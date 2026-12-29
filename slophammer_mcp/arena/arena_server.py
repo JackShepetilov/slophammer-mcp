@@ -73,32 +73,55 @@ def _detect_lua_hooks(script: str) -> list[str]:
     return hooks
 
 
-def _validate_attacker_plan(plan: dict[str, Any], budget: int) -> tuple[bool, str, dict[str, Any], int]:
-    wid = normalize_weapon_id(str(plan.get("weapon", "x13")))
-    armor_tier = max(0, min(2, int(plan.get("armor_tier", 1))))
+def _validate_attacker_plan(plan: dict[str, Any], budget: int) -> tuple[bool, str, dict[str, Any], int, list[str]]:
+    warnings: list[str] = []
+    wid_raw = str(plan.get("weapon", "x13"))
+    wid = normalize_weapon_id(wid_raw)
+    if wid_raw.strip().lower() not in WEAPONS and wid_raw.strip().lower() not in ("", "ag14w", "akx203", "val", "mx16a4", "sigmcx"):
+        warnings.append(f"Unknown weapon '{wid_raw}' normalized to '{wid}'.")
+    raw_armor = plan.get("armor_tier", plan.get("armor", 1))
+    if "armor" in plan and "armor_tier" not in plan:
+        warnings.append("Mapped alias 'armor' -> 'armor_tier'.")
+    armor_tier = max(0, min(2, int(raw_armor)))
+    if int(raw_armor) != armor_tier:
+        warnings.append(f"armor_tier={raw_armor} clamped to {armor_tier} (valid 0..2).")
     norm: dict[str, Any] = {"weapon": wid, "armor_tier": armor_tier}
     cost = WEAPONS[wid].price + ECONOMY["player_armor_price"][armor_tier]
+    nested_g = plan.get("grenades") if isinstance(plan.get("grenades"), dict) else {}
+    nested_gd = plan.get("gadgets") if isinstance(plan.get("gadgets"), dict) else {}
     for g in ("smoke", "flash", "frag", "decoy"):
-        cnt = max(0, min(2, int(plan.get(g, 0))))
+        raw_v = int(plan.get(g, nested_g.get(g, 0)))
+        cnt = max(0, min(2, raw_v))
+        if raw_v != cnt:
+            warnings.append(f"{g}={raw_v} clamped to {cnt} (max 2 per grenade type; charged only for {cnt}).")
         norm[g] = cnt
         cost += cnt * ECONOMY["player_grenade_price"][g]
     for gd in ("c2", "fake_c2", "wedge", "silent_breach"):
-        cnt = max(0, min(3, int(plan.get(gd, 0))))
+        raw_v = int(plan.get(gd, nested_gd.get(gd, 0)))
+        cnt = max(0, min(3, raw_v))
+        if raw_v != cnt:
+            warnings.append(f"{gd}={raw_v} clamped to {cnt} (max 3 per gadget type; charged only for {cnt}).")
         norm[gd] = cnt
         cost += cnt * ECONOMY["player_gadget_price"][gd]
+    known_keys = {"weapon", "armor_tier", "armor", "smoke", "flash", "frag", "decoy", "c2", "fake_c2", "wedge", "silent_breach", "grenades", "gadgets"}
+    unknown = [k for k in plan.keys() if k not in known_keys]
+    if unknown:
+        warnings.append(f"Ignored unknown plan keys: {unknown}")
     if cost > budget:
         return (
             False,
             f"Attacker loadout costs ${cost}, exceeding round budget ${budget} by ${cost - budget}.",
             norm,
             cost,
+            warnings,
         )
-    return True, "ok", norm, cost
+    return True, "ok", norm, cost, warnings
 
 
-def _validate_defender_plan(bots_in: list[dict[str, Any]], budget: int) -> tuple[bool, str, list[dict[str, Any]], int]:
+def _validate_defender_plan(bots_in: list[dict[str, Any]], budget: int) -> tuple[bool, str, list[dict[str, Any]], int, list[str]]:
+    warnings: list[str] = []
     if not isinstance(bots_in, list) or not (1 <= len(bots_in) <= 6):
-        return False, "bots must be a list of 1 to 6 bot loadout entries.", [], 0
+        return False, "bots must be a list of 1 to 6 bot loadout entries.", [], 0, warnings
     default_roles = ["king", "site_b_anchor", "support", "mid_controller", "site_a_anchor", "flanker"]
     norm_bots: list[dict[str, Any]] = []
     cost = 0
@@ -109,12 +132,19 @@ def _validate_defender_plan(bots_in: list[dict[str, Any]], budget: int) -> tuple
         if is_king:
             king_count += 1
         wid = normalize_weapon_id(str(raw.get("weapon", "x13")))
-        atier = max(0, min(2, int(raw.get("armor_tier", 0))))
-        gcnt = max(0, min(3, int(raw.get("grenades", 0))))
+        raw_atier = int(raw.get("armor_tier", raw.get("armor", 0)))
+        atier = max(0, min(2, raw_atier))
+        if raw_atier != atier:
+            warnings.append(f"slot {slot}: armor_tier={raw_atier} clamped to {atier}.")
+        raw_gcnt = int(raw.get("grenades", 0))
+        gcnt = max(0, min(3, raw_gcnt))
+        if raw_gcnt != gcnt:
+            warnings.append(f"slot {slot}: grenades={raw_gcnt} clamped to {gcnt} (max 3).")
         gtype = str(raw.get("grenade_type", "frag" if gcnt > 0 else "")).strip().lower()
         if gcnt == 0:
             gtype = ""
         elif gtype not in ECONOMY["ai_grenade_price"]:
+            warnings.append(f"slot {slot}: unknown grenade_type '{gtype}' normalized to 'frag'.")
             gtype = "frag"
         role = str(raw.get("role", default_roles[slot]))[:40]
         cost += (
@@ -134,6 +164,7 @@ def _validate_defender_plan(bots_in: list[dict[str, Any]], budget: int) -> tuple
             }
         )
     if king_count != 1:
+        warnings.append(f"king_count={king_count} != 1; reassigned is_king=True to slot 0.")
         for i, b in enumerate(norm_bots):
             b["is_king"] = i == 0
     if cost > budget:
@@ -142,8 +173,9 @@ def _validate_defender_plan(bots_in: list[dict[str, Any]], budget: int) -> tuple
             f"Defender 6-bot plan costs ${cost}, exceeding effective round budget ${budget} by ${cost - budget}.",
             norm_bots,
             cost,
+            warnings,
         )
-    return True, "ok", norm_bots, cost
+    return True, "ok", norm_bots, cost, warnings
 
 
 def _filter_report_for_role(rep: dict[str, Any], role: str) -> dict[str, Any]:
@@ -176,6 +208,7 @@ def _filter_report_for_role(rep: dict[str, Any], role: str) -> dict[str, Any]:
                 "op_shots": rep["op_shots"],
                 "op_hits": rep["op_hits"],
                 "op_hs_rate": rep["op_hs_rate"],
+                "self_frag_dmg": rep.get("self_frag_dmg", 0.0),
                 "your_lua_ok": rep["attacker_lua_ok"],
                 "your_lua_error": rep["attacker_lua_error"],
                 "your_lua_stats": rep["attacker_lua_stats"],
@@ -477,13 +510,20 @@ class ArenaRoom:
                 return {"ok": False, "error": "Match is already finished."}
             budget = self._effective_budget(role)
             if role == "attacker":
-                ok, msg, norm, cost = _validate_attacker_plan(args, budget)
+                ok, msg, norm, cost, warnings = _validate_attacker_plan(args, budget)
             else:
-                ok, msg, norm, cost = _validate_defender_plan(args.get("bots", []), budget)
+                ok, msg, norm, cost, warnings = _validate_defender_plan(args.get("bots", []), budget)
             if not ok:
-                return {"ok": False, "error": msg, "budget": budget, "cost": cost}
+                return {"ok": False, "error": msg, "budget": budget, "cost": cost, "plan": norm, "warnings": warnings}
             self.sides[role].plan = norm
-            return {"ok": True, "role": role, "round": self.current_round, "budget": budget, "cost": cost, "remaining": budget - cost}
+            out: dict[str, Any] = {
+                "ok": True, "role": role, "round": self.current_round,
+                "budget": budget, "cost": cost, "remaining": budget - cost,
+                "plan": norm,
+            }
+            if warnings:
+                out["warnings"] = warnings
+            return out
 
     def _run_round_locked_snapshot(self) -> dict[str, Any]:
         """Must be called with self._cond held when both sides are ready and simulating=False."""
@@ -521,6 +561,20 @@ class ArenaRoom:
                 self.out_dir.mkdir(parents=True, exist_ok=True)
                 (self.out_dir / f"r{round_num}_attacker.lua").write_text(att_lua, encoding="utf-8")
                 (self.out_dir / f"r{round_num}_defender.lua").write_text(def_lua, encoding="utf-8")
+                (self.out_dir / f"r{round_num}_plans.json").write_text(
+                    json.dumps(
+                        {
+                            "round": round_num,
+                            "seed": seed,
+                            "attacker_loadout": att_plan,
+                            "defender_plan": def_plan,
+                            "attacker_directive": att.directive_name,
+                            "defender_directive": df.directive_name,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
                 (self.out_dir / "latest_match_gotv.html").write_text(gotv_html, encoding="utf-8")
                 (self.out_dir / "latest_match.slopreplay").write_bytes(slop_bytes)
                 compact = [{k: v for k, v in r.items() if k != "replay"} for r in reports_snapshot]
@@ -547,6 +601,8 @@ class ArenaRoom:
         self.cached_slopreplay = slop_bytes
         self.sides["attacker"].ready_for_round = 0
         self.sides["defender"].ready_for_round = 0
+        self.sides["attacker"].ready_round_marker = 0
+        self.sides["defender"].ready_round_marker = 0
         self.sides["attacker"].plan = None
         self.sides["defender"].plan = None
 
@@ -600,6 +656,7 @@ class ArenaRoom:
                 rep = self._run_round_locked_snapshot()
                 return {
                     "ok": True,
+                    "resolved": True,
                     "status": "round_completed",
                     "round_report": _filter_report_for_role(rep, role),
                     "match_state": self.get_match_state(role),
@@ -749,6 +806,7 @@ class ArenaRoom:
                     "decoy": {"type": "integer", "description": "0-2 ($100 each)"},
                     "silent_breach": {"type": "integer", "description": "0-3 ($300 each)"},
                     "c2": {"type": "integer", "description": "0-3 ($450 each)"},
+                    "fake_c2": {"type": "integer", "description": "0-3 ($200 each)"},
                     "wedge": {"type": "integer", "description": "0-3 ($250 each)"},
                 },
             }

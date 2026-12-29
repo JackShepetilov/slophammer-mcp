@@ -517,7 +517,9 @@ class MapGeometry:
             (x + rx * 18.0, y + ry * 18.0, z_sh),
             (x - rx * 18.0, y - ry * 18.0, z_sh),
         ]
-        if is_player:
+        # Include eye/camera crown for players AND crouched bots so crouched eye_z (+117 cm)
+        # can never create a one-way head-glitch above 90-110 cm cover!
+        if is_player or crouch:
             pts.append((x, y, z_cam))
         return pts
 
@@ -528,13 +530,16 @@ class MapGeometry:
         t_crouch: bool = False, t_is_player: bool = True,
         closed_doors: set[str] | None = None,
         smokes: list[tuple[float, float, float, float, float]] | None = None,
+        muzzle_drop_cm: float = 0.0,
     ) -> tuple[int, int, float, str]:
         """Return (visible_count, total_count, body_factor, exposure_profile)."""
         pts = self.body_samples(tx, ty, t_floor_z, t_yaw_deg, crouch=t_crouch, is_player=t_is_player)
+        mz = ez - muzzle_drop_cm
         vis_idx: list[int] = []
         for idx, (px, py, pz) in enumerate(pts):
             if self.has_los(ex, ey, ez, px, py, pz, closed_doors=closed_doors, smokes=smokes):
-                vis_idx.append(idx)
+                if muzzle_drop_cm <= 0.0 or self.has_los(ex, ey, mz, px, py, pz, closed_doors=closed_doors, smokes=smokes):
+                    vis_idx.append(idx)
         vc = len(vis_idx)
         tot = len(pts)
         if vc == 0:
@@ -546,11 +551,14 @@ class MapGeometry:
             bf = 0.72
         else:
             bf = 0.45
-        # Profile: waist is idx 0
+        # Profile: waist is idx 0, head is idx 1, eye/cam is idx 4
+        has_head = (1 in vis_idx) or (4 in vis_idx)
         if 0 in vis_idx and vc >= 3:
             prof = "full"
-        elif vc <= 2 and 0 not in vis_idx and (1 in vis_idx or 4 in vis_idx) and (2 not in vis_idx and 3 not in vis_idx):
+        elif vc <= 2 and 0 not in vis_idx and has_head and (2 not in vis_idx and 3 not in vis_idx):
             prof = "head_only"
+        elif not has_head and 0 not in vis_idx:
+            prof = "limb_only"
         else:
             prof = "upper"
         return vc, tot, bf, prof

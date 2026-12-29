@@ -139,12 +139,12 @@ return {
     local count = 0
     state.set_tripped(false)
     _debug.sethook(function()
-      count = count + 500
+      count = count + 100
       if count > limit then
         state.set_tripped(true)
         _error("INSTRUCTION_BUDGET_EXCEEDED>" .. _tostring(limit))
       end
-    end, "", 500)
+    end, "", 100)
     local ok, res = _pcall(fn)
     _debug.sethook()
     if state.is_tripped() or not ok then
@@ -161,12 +161,12 @@ return {
     local count = 0
     state.set_tripped(false)
     _debug.sethook(function()
-      count = count + 500
+      count = count + 100
       if count > limit then
         state.set_tripped(true)
         _error("INSTRUCTION_BUDGET_EXCEEDED>" .. _tostring(limit))
       end
-    end, "", 500)
+    end, "", 100)
     local ok, res
     if arg2 ~= nil then
       ok, res = _pcall(fn, arg1, arg2)
@@ -272,7 +272,7 @@ class SandboxedLuaVM:
         if existed:
             st = self.stats.setdefault(hook_name, HookStats())
             st.calls += 1
-            st.peak_instructions = max(st.peak_instructions, int(ins or 0))
+            st.peak_instructions = max(st.peak_instructions, max(1, int(ins or 0)))
             if not ok:
                 st.errors += 1
                 st.last_error = str(err)

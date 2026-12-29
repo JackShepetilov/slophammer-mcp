@@ -21,11 +21,11 @@ Your Lua 5.4 script controls high-level tactics (`0.5 s` `on_tick(ctx)` + instan
 ## 2. Fair Fog-of-War Context `ctx`
 - Scalars: `ctx.time`, `ctx.phase`, `ctx.match_round`, `ctx.round_time_remaining_s`, `ctx.extraction_active`, `ctx.extraction_time_remaining_s`, `ctx.active_extraction_id`, `ctx.enemies_alive`, `ctx.king_alive`.
 - `ctx.self`: `{ x, y, z, yaw, zone, room, hp, max_hp, armor, has_helmet, weapon, ammo, reserve_ammo, reloading, stance, ads, blind, concussed, grenades = {flash, smoke, frag, decoy}, gadgets = {c2, fake_c2, wedge, silent_breach}, assault_active, echolocation_active }`.
-- `ctx.visible_enemies[]`: only bots currently in 3D LOS inside `ctrl_v1`'s `110 deg` FOV: `{ id, is_king, zone, x, y, z, dist_cm, rel_angle_deg, weapon, crouching }`.
-- `ctx.recent_contacts[]`: recently sighted bots (up to `8 s` old): `{ id, is_king, zone, x, y, z, age_s }`.
+- `ctx.visible_enemies[]`: only living bots currently in 3D LOS inside `ctrl_v1`'s `110 deg` FOV: `{ id, is_king, zone, x, y, z, dist_cm, rel_angle_deg, weapon, crouching }`.
+- `ctx.recent_contacts[]`: recently sighted living bots (up to `8 s` old; dead bots are immediately removed): `{ id, is_king, zone, x, y, z, age_s }`.
 - `ctx.heard_intel[]`: acoustic sounds with `0.45 s` report delay & wall uncertainty (`source`, `subkind`, `zone`, `x, y, z`, `age_s`, `uncertainty_m`, `walls`).
-- `ctx.echo_clouds[]`: occluded defender probability clouds when Echolocation (`sonar`) promotion is active.
-- `ctx.terminals[]`, `ctx.extraction_zones[]`, `ctx.nearby_doors[]` (`<= 1400 cm`), `ctx.active_smokes[]`, `ctx.zones[]`, `ctx.cover_nodes[]`.
+- `ctx.echo_clouds[]`: occluded defender probability clouds when Echolocation (`sonar`) promotion is active (`<= 2400 cm` hipfire, `<= 4440 cm` inside `18 deg` ADS cone, `<= 1728 cm` peripheral while ADS; `is_king` is `true` only on direct `walls == 0` LOS, always `false` through walls): `{ x, y, z, dist_cm, walls, is_king }`.
+- `ctx.terminals[]`, `ctx.extraction_zones[]`, `ctx.nearby_doors[]` (`<= 1200 cm` with LOS or `<= 320 cm`), `ctx.active_smokes[]`, `ctx.zones[]`, `ctx.cover_nodes[]`.
 
 ## 3. Operative Commands `cmd.*`
 - Movement & Stance:
@@ -41,11 +41,11 @@ Your Lua 5.4 script controls high-level tactics (`0.5 s` `on_tick(ctx)` + instan
   - `cmd.set_fire_mode("auto" | "burst" | "tap" | "hold_fire")`
   - `cmd.set_target_policy("nearest_angle" | "nearest_dist" | "king_first" | "lowest_hp" [, priority_bot_id])`
 - Utility, Doors & Objectives:
-  - `cmd.throw_flash(x, y, z)` / `cmd.throw_smoke(x, y, z)` / `cmd.throw_frag(x, y, z)` / `cmd.throw_decoy(x, y, z)` -> `(ok, reason)`
-  - `cmd.door_interact(door_id, "open" | "close" | "c2" | "silent_breach" | "wedge")` -> `(ok, reason)`
+  - `cmd.throw_flash(x, y, z)` / `cmd.throw_smoke(x, y, z)` / `cmd.throw_frag(x, y, z)` / `cmd.throw_decoy(x, y, z)` -> `(ok, reason)` *(shared `1.5 s` throw cooldown across all grenade types)*
+  - `cmd.door_interact(door_id, "open" | "close" | "c2" | "silent_breach" | "wedge")` -> `(ok, reason)` *(requires `<= 260 cm` 2D & `|dZ| <= 180 cm`)*
   - `cmd.plant_terminal("A" | "B")`
   - `cmd.extract()` - moves to active exit pad and holds `[E]` (`1.8 s`).
-  - `cmd.choose_promotion("assault" | "sonar" | "override")`
+  - `cmd.choose_promotion("assault" | "sonar" | "override")` - pre-select promotion protocol BEFORE terminal hack completes (default `"assault"`; calling inside `system_promotion_triggered` is too late because the promotion is already applied).
 - Static Geometry Queries (`<= 16` calls/hook, zero hidden-entity leakage):
   - `cmd.raycast(x1, y1, z1, x2, y2, z2)`
   - `cmd.eval_concealment(x, y, z, yaw [, crouch])`

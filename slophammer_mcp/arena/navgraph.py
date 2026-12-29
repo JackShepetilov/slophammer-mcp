@@ -254,14 +254,24 @@ class NavGraph:
         impassable_doors: set[str] | None = None,
         closed_door_penalty_cm: float = 160.0,
         closed_unlocked_doors: set[str] | None = None,
+        allow_partial: bool = True,
     ) -> list[tuple[float, float, float]]:
-        """3D A* pathfinding respecting live locked/wedged doors and optional closed-door cost."""
+        """3D A* pathfinding respecting live locked/wedged doors and optional closed-door cost.
+
+        When `allow_partial=True` and `goal` is unreachable due to locked doors (or sits inside
+        a locked doorway OBB), falls back to the closest reachable node on the start side so
+        agents walk cleanly up to locked doors to breach/open them instead of freezing in place.
+        """
         s_idx = self.nearest_node(*start)
         g_idx = self.nearest_node(*goal)
         if s_idx == g_idx:
             return [self.nodes[g_idx]]
 
         gx, gy, gz = self.nodes[g_idx]
+        sx, sy, sz = self.nodes[s_idx]
+        best_u = s_idx
+        best_d2 = (sx - goal[0]) ** 2 + (sy - goal[1]) ** 2 + ((sz - goal[2]) * 3.0) ** 2
+
         open_heap: list[tuple[float, int]] = [(0.0, s_idx)]
         g_score: dict[int, float] = {s_idx: 0.0}
         came_from: dict[int, int] = {}
@@ -280,6 +290,11 @@ class NavGraph:
                 path.reverse()
                 return path
             closed.add(u)
+            ux, uy, uz = self.nodes[u]
+            ud2 = (ux - goal[0]) ** 2 + (uy - goal[1]) ** 2 + ((uz - goal[2]) * 3.0) ** 2
+            if ud2 < best_d2:
+                best_d2 = ud2
+                best_u = u
             gu = g_score[u]
             for v, cost, door_id in self.adj[u]:
                 if v in closed:
@@ -295,6 +310,14 @@ class NavGraph:
                     h = math.sqrt((vx - gx) ** 2 + (vy - gy) ** 2 + (vz - gz) ** 2)
                     heapq.heappush(open_heap, (ng + h, v))
 
+        if allow_partial and best_u != s_idx:
+            path = []
+            cur = best_u
+            while cur in came_from:
+                path.append(self.nodes[cur])
+                cur = came_from[cur]
+            path.reverse()
+            return path
         return []
 
     def path_length(self, path: list[tuple[float, float, float]], start: tuple[float, float, float]) -> float:

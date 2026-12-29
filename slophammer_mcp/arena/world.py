@@ -96,6 +96,7 @@ class BotState:
     # Combat & exposure tracking
     sees_enemy: bool = False
     in_view_time_s: float = 0.0
+    last_exposure_ev_t: float = -10.0
     next_shot_t: float = 0.0
     burst_shots: int = 0
     burst_cd_until: float = -1.0
@@ -465,6 +466,7 @@ class UrbanEscapeSim:
         self.total_dmg_to_op = 0.0
         self.bullet_dmg_to_op = 0.0
         self.frag_dmg_to_op = 0.0
+        self.self_frag_dmg_to_op = 0.0
         self.exposed_wall_s = 0.0
         self.multi_bot_exposed_s = 0.0
         self.channel_under_fire_dmg = 0.0
@@ -704,7 +706,14 @@ class UrbanEscapeSim:
             if not b or not cn:
                 return False
             b.cover_node_id = str(cover_id)
-            return _order_move(b, float(cn["x"]), float(cn["y"]), float(cn["z"]), True, float(hold_sec or 5.0))
+            tx, ty, tz = float(cn["x"]), float(cn["y"]), float(cn["z"])
+            # For tall corner cover (low=False), use the baked peek position when standing & ready
+            # so bots actually have overwatch LOS along their documented sees_doors!
+            if not b.crouch and not b.weapon_tucked and "px" in cn:
+                px, py, pz = float(cn["px"]), float(cn["py"]), float(cn["pz"])
+                if (px != tx or py != ty) and self.geom.capsule_fits(px, py, pz, radius=22.0):
+                    tx, ty, tz = px, py, pz
+            return _order_move(b, tx, ty, tz, True, float(hold_sec or 5.0))
 
         def bot_take_cover(bid: Any, a: Any, b_: Any = None, c: Any = None, r: Any = 400.0, hold_sec: Any = 5.0) -> bool:
             bot = _get_bot(bid)
@@ -1347,7 +1356,7 @@ class UrbanEscapeSim:
             d = self.doors.get(str(did))
             if not d or not self.op.alive:
                 return False, "invalid"
-            if math.hypot(self.op.x - d.x, self.op.y - d.y) > 250.0 or abs(self.op.z - d.z) > 180.0:
+            if math.hypot(self.op.x - d.x, self.op.y - d.y) > 260.0 or abs(self.op.z - d.z) > 180.0:
                 return False, "too_far"
             a = str(action or "open").lower()
             if a == "open" and d.state == "closed":
@@ -1408,12 +1417,14 @@ class UrbanEscapeSim:
                 self.op.cmd.want_extract = True
             return True
 
-        def choose_promotion(proto: Any) -> bool:
+        def choose_promotion(proto: Any) -> tuple[bool, str]:
+            if self.promotion_active:
+                return False, "already_promoted"
             p = str(proto or "assault").lower()
             if p in ("assault", "sonar", "echolocation", "override"):
                 self.op.cmd.promotion_choice = "sonar" if p == "echolocation" else p
-                return True
-            return False
+                return True, "ok"
+            return False, "invalid_protocol"
 
         def raycast_cmd(x1: Any, y1: Any, z1: Any, x2: Any, y2: Any, z2: Any) -> Any:
             if self.raycast_budget_att >= 16:
@@ -1566,9 +1577,12 @@ class UrbanEscapeSim:
                 "slot": b.slot, "id": b.id, "bot_id": b.id, "role": b.role,
                 "is_king": b.is_king, "is_commander": b.is_king,
                 "weapon": b.weapon_id, "armor_tier": b.armor_tier,
+                "armor": round(b.armor, 1), "max_armor": 100.0 if b.armor_tier >= 1 else 0.0,
+                "has_helmet": b.has_helmet,
                 "grenade_type": b.grenade_type, "grenades": b.grenades,
                 "squad": b.squad, "alive": b.alive,
-                "hp": round(b.hp, 1), "max_hp": b.max_hp, "shield": 0.0, "max_shield": 0.0,
+                "hp": round(b.hp, 1), "max_hp": b.max_hp,
+                "shield": round(b.armor, 1), "max_shield": 100.0 if b.armor_tier >= 1 else 0.0,
                 "x": round(b.x, 1), "y": round(b.y, 1), "z": round(b.z, 1), "yaw": round(b.yaw, 1),
                 "zone": bz, "zone_id": bz,
                 "sees_enemy": b.sees_enemy, "is_shooting": b.is_shooting,
@@ -1708,6 +1722,9 @@ class UrbanEscapeSim:
         visible_enemies = []
         recent_contacts = []
         for c in self.att_contacts.values():
+            tb = self.bots_by_id.get(c["id"])
+            if tb is None or not tb.alive:
+                continue
             age = max(0.0, self.time_s - c["t"])
             if c["seen_now"]:
                 visible_enemies.append({
@@ -1908,8 +1925,7 @@ class UrbanEscapeSim:
                                 b.hp -= OBJECTIVES["door_c2_dmg"]
                                 b.stun_remaining_s = max(b.stun_remaining_s, 1.8)
                                 if b.hp <= 0.0:
-                                    b.alive = False
-                                    b.death_t = self.time_s
+                                    self._on_bot_killed(b, def_vm, att_vm)
                     self._emit_event({"type": "tactical_door_breached", "door_id": d.id, "room_id": d.room}, def_vm, att_vm, True, True)
 
     def _step_grenades_and_smokes(self, dt: float, def_vm: SandboxedLuaVM | None, att_vm: SandboxedLuaVM | None) -> None:
@@ -1974,9 +1990,16 @@ class UrbanEscapeSim:
                     if hd > 0.0:
                         self.op.hp -= hd
                         self.op.armor = new_arm
-                        self.total_dmg_to_op += hd
-                        self.frag_dmg_to_op += hd
+                        if g.by_player:
+                            self.self_frag_dmg_to_op += hd
+                        else:
+                            self.total_dmg_to_op += hd
+                            self.frag_dmg_to_op += hd
                         self.op.stun_remaining_s = max(self.op.stun_remaining_s, stun)
+                        self._emit_event({
+                            "type": "took_damage", "dmg": round(hd, 1), "hp": round(max(0.0, self.op.hp), 1),
+                            "from_dir_yaw": round(yaw_between(self.op.x, self.op.y, dx, dy), 1), "source": "frag",
+                        }, def_vm, att_vm, False, True)
                         if self.op.hp <= 0.0:
                             self.op.alive = False
                             self.op.hp = 0.0
@@ -1991,9 +2014,7 @@ class UrbanEscapeSim:
                         b.hp_dmg_taken += hd
                         b.stun_remaining_s = max(b.stun_remaining_s, stun)
                         if b.hp <= 0.0:
-                            b.alive = False
-                            b.hp = 0.0
-                            b.death_t = self.time_s
+                            self._on_bot_killed(b, def_vm, att_vm)
             elif g.gtype == "flash":
                 self._emit_sound(g.by_player, "explosion", "flash", dx, dy, dz, 2400.0)
                 if self.op.alive:
@@ -2237,12 +2258,46 @@ class UrbanEscapeSim:
             max_turn = 340.0 * dt
             b.yaw = (want_yaw if abs(diff) <= max_turn else b.yaw + math.copysign(max_turn, diff)) % 360.0
 
-            # Update cover flag
+            # Update cover flag (accepts both tucked cover point and baked peek point)
             if b.cover_node_id and b.cover_node_id in self.geom.cover_by_id:
                 cn = self.geom.cover_by_id[b.cover_node_id]
-                b.in_cover = math.hypot(b.x - float(cn["x"]), b.y - float(cn["y"])) <= 95.0
+                d_cov = math.hypot(b.x - float(cn["x"]), b.y - float(cn["y"]))
+                if "px" in cn:
+                    d_cov = min(d_cov, math.hypot(b.x - float(cn["px"]), b.y - float(cn["py"])))
+                b.in_cover = d_cov <= 115.0
             else:
                 b.in_cover = False
+
+        # 3. Physical bot-to-bot separation (prevents multiple defenders stacking on identical coordinates)
+        alive_b = [b for b in self.bots if b.alive]
+        min_sep = 62.0
+        closed_d = self._closed_doors()
+        for i in range(len(alive_b)):
+            bi = alive_b[i]
+            for j in range(i + 1, len(alive_b)):
+                bj = alive_b[j]
+                if abs(bi.z - bj.z) > 120.0:
+                    continue
+                dx_s = bj.x - bi.x
+                dy_s = bj.y - bi.y
+                dist_s = math.hypot(dx_s, dy_s)
+                if dist_s < min_sep:
+                    if dist_s < 1.0:
+                        ang = (bi.slot * 1.1 + bj.slot * 2.3)
+                        ux, uy = math.cos(ang), math.sin(ang)
+                    else:
+                        ux, uy = dx_s / dist_s, dy_s / dist_s
+                    push = min(14.0, (min_sep - dist_s) * 0.55)
+                    for target_b, sgn in ((bj, 1.0), (bi, -1.0)):
+                        if target_b.defuse_progress_s > 0.0:
+                            continue
+                        nx, ny = target_b.x + ux * push * sgn, target_b.y + uy * push * sgn
+                        if self.geom.capsule_fits(nx, ny, target_b.z, radius=24.0, height=160.0, closed_doors=closed_d):
+                            fls = self.geom.floor_surfaces_at(nx, ny)
+                            if fls:
+                                bf = min(fls, key=lambda f: abs(f - target_b.z))
+                                if abs(bf - target_b.z) <= 40.0:
+                                    target_b.x, target_b.y, target_b.z = nx, ny, bf
 
     def _step_sensors_and_combat(self, dt: float, def_vm: SandboxedLuaVM | None, att_vm: SandboxedLuaVM | None) -> None:
         closed = self._closed_doors()
@@ -2347,14 +2402,31 @@ class UrbanEscapeSim:
             # Check if Bot sees Operative (FOV 65 deg half-angle, unless blind)
             ang_bot_to_op = abs(angle_diff_deg(b.yaw, yaw_between(b.x, b.y, op.x, op.y)))
             if b.blind_remaining_s > 0.25 or ang_bot_to_op > MOVEMENT["bot_fov_half_deg"]:
+                if was_seeing:
+                    self._emit_event({
+                        "type": "player_exposure", "phase": "end", "bot_id": b.id, "role": b.role,
+                        "zone_id": self.geom.zone_at(op.x, op.y, op.z), "bot_zone_id": self.geom.zone_at(b.x, b.y, b.z),
+                        "visible_fraction": 0.0, "exposure_profile": "none",
+                        "exposure_duration_s": round(b.in_view_time_s, 2), "duration_s": round(b.in_view_time_s, 2),
+                        "distance_cm": round(d3, 1), "dz": round(op.z - b.z, 1), "player_crouching": op.is_crouching,
+                    }, def_vm, att_vm, True, False)
                 b.in_view_time_s = 0.0
                 continue
 
-            vc, _tot, body_f, prof = self.geom.visible_body_fraction(
+            vc, tot_s, body_f, prof = self.geom.visible_body_fraction(
                 b.x, b.y, b.eye_z, op.x, op.y, op.z, op.yaw,
                 t_crouch=op.is_crouching, t_is_player=True, closed_doors=closed, smokes=smokes,
+                muzzle_drop_cm=8.0,
             )
             if vc == 0:
+                if was_seeing:
+                    self._emit_event({
+                        "type": "player_exposure", "phase": "end", "bot_id": b.id, "role": b.role,
+                        "zone_id": self.geom.zone_at(op.x, op.y, op.z), "bot_zone_id": self.geom.zone_at(b.x, b.y, b.z),
+                        "visible_fraction": 0.0, "exposure_profile": "none",
+                        "exposure_duration_s": round(b.in_view_time_s, 2), "duration_s": round(b.in_view_time_s, 2),
+                        "distance_cm": round(d3, 1), "dz": round(op.z - b.z, 1), "player_crouching": op.is_crouching,
+                    }, def_vm, att_vm, True, False)
                 b.in_view_time_s = 0.0
                 continue
 
@@ -2397,6 +2469,16 @@ class UrbanEscapeSim:
 
             b.last_alert_t = self.time_s
             b.in_view_time_s += dt
+            if (not was_seeing) or (self.time_s - b.last_exposure_ev_t >= 0.50):
+                b.last_exposure_ev_t = self.time_s
+                self._emit_event({
+                    "type": "player_exposure", "phase": "start" if not was_seeing else "update",
+                    "bot_id": b.id, "role": b.role,
+                    "zone_id": oz, "bot_zone_id": self.geom.zone_at(b.x, b.y, b.z),
+                    "visible_fraction": round(vc / max(1, tot_s), 2), "exposure_profile": prof,
+                    "exposure_duration_s": round(b.in_view_time_s, 2), "duration_s": round(b.in_view_time_s, 2),
+                    "distance_cm": round(d3, 1), "dz": round(op.z - b.z, 1), "player_crouching": op.is_crouching,
+                }, def_vm, att_vm, True, False)
             if b.combat_profile != "hold_fire" and b.stun_remaining_s <= 0.0 and not (b.look_force and self.time_s < b.look_until):
                 flank_m, is_rear = compute_flank_mult(op.yaw, op.x, op.y, b.x, b.y)
                 active_threat_bots.append((b, d3, body_f, flank_m, is_rear, prof))
@@ -2551,17 +2633,28 @@ class UrbanEscapeSim:
                             self.op_hs += 1
                     if se["killed"]:
                         tb = self.bots_by_id[se["target_id"]]
-                        tb.death_t = self.time_s
-                        bz = self.geom.zone_at(tb.x, tb.y, tb.z)
-                        if tb.defuse_terminal_id:
-                            self._emit_event({"type": "defuse_interrupted", "door_id": tb.defuse_terminal_id, "bot_id": tb.id, "reason": "bot_down"}, def_vm, att_vm, True, False)
-                            tb.defuse_terminal_id = ""
-                            if self.defuser_bot_id == tb.id:
-                                self.defuser_bot_id = ""
-                        self._emit_event({"type": "enemy_killed", "bot_id": tb.id, "role": tb.role, "zone_id": bz}, def_vm, att_vm, True, True)
-                        alive_rem = sum(1 for b in self.bots if b.alive)
-                        if tb.is_king and alive_rem > 0 and not self.extraction_active:
-                            self._trigger_extraction(tb, def_vm, att_vm)
+                        self._on_bot_killed(tb, def_vm, att_vm)
+
+    def _on_bot_killed(self, tb: BotState, def_vm: SandboxedLuaVM | None, att_vm: SandboxedLuaVM | None) -> None:
+        """Unified death handler (bullet, frag, C2): clears stale visibility BEFORE emitting events."""
+        tb.alive = False
+        tb.hp = 0.0
+        tb.sees_enemy = False
+        tb.is_shooting = False
+        if tb.death_t < 0.0:
+            tb.death_t = self.time_s
+        self.att_contacts.pop(tb.id, None)
+        bz = self.geom.zone_at(tb.x, tb.y, tb.z)
+        if tb.defuse_terminal_id:
+            self._emit_event({"type": "defuse_interrupted", "door_id": tb.defuse_terminal_id, "bot_id": tb.id, "reason": "bot_down"}, def_vm, att_vm, True, False)
+            tb.defuse_terminal_id = ""
+            tb.defuse_progress_s = 0.0
+            if self.defuser_bot_id == tb.id:
+                self.defuser_bot_id = ""
+        self._emit_event({"type": "enemy_killed", "bot_id": tb.id, "role": tb.role, "zone_id": bz}, def_vm, att_vm, True, True)
+        alive_rem = sum(1 for b in self.bots if b.alive)
+        if tb.is_king and alive_rem > 0 and not self.extraction_active:
+            self._trigger_extraction(tb, def_vm, att_vm)
 
     def _trigger_extraction(self, king: BotState, def_vm: SandboxedLuaVM | None, att_vm: SandboxedLuaVM | None) -> None:
         self.extraction_active = True
@@ -2772,7 +2865,18 @@ class UrbanEscapeSim:
         att_vm_holder: list[SandboxedLuaVM | None] = [None]
         def_vm = SandboxedLuaVM(self._make_defender_cmds(def_vm_holder))
         att_vm = SandboxedLuaVM(self._make_attacker_cmds(att_vm_holder))
-        def_vm.set_static_ctx_fields({"zones": self.geom.zones, "zone_by_id": self.geom.zone_by_id, "cover_nodes": self.geom.cover_nodes})
+        map_tactics_ctx = {
+            "loaded": True,
+            "map": self.geom.map_raw.get("map", "L_UrbanEscape_Quarter"),
+            "cover_count": len(self.geom.cover_nodes),
+            "door_overwatch": self.geom.map_raw.get("door_overwatch", {}),
+        }
+        def_vm.set_static_ctx_fields({
+            "zones": self.geom.zones,
+            "zone_by_id": self.geom.zone_by_id,
+            "cover_nodes": self.geom.cover_nodes,
+            "map_tactics": map_tactics_ctx,
+        })
         att_vm.set_static_ctx_fields({"zones": self.geom.zones, "cover_nodes": self.geom.cover_nodes})
         def_vm_holder[0] = def_vm
         att_vm_holder[0] = att_vm
@@ -2822,6 +2926,15 @@ class UrbanEscapeSim:
         # Update match score, Adaptive Handicap (-2..+2), and Economy
         self._apply_round_end_economy(winner, reason)
 
+        def_stats = def_vm.stats_dict()
+        att_stats = att_vm.stats_dict()
+        def_rt_errs = [f"{hk}: {st['last_error']}" for hk, st in def_stats.items() if st.get("errors", 0) > 0]
+        att_rt_errs = [f"{hk}: {st['last_error']}" for hk, st in att_stats.items() if st.get("errors", 0) > 0]
+        def_ok_final = bool(ok_d and not def_rt_errs)
+        att_ok_final = bool(ok_a and not att_rt_errs)
+        def_err_final = err_d or (def_rt_errs[0] if def_rt_errs else "")
+        att_err_final = err_a or (att_rt_errs[0] if att_rt_errs else "")
+
         kills = sum(1 for b in self.bots if not b.alive)
         lat_p50 = sorted(self.op_lateral_speeds)[len(self.op_lateral_speeds) // 2] if self.op_lateral_speeds else 0.0
         report = {
@@ -2840,6 +2953,7 @@ class UrbanEscapeSim:
             "dmg_to_operative": round(self.total_dmg_to_op, 1),
             "bullet_dmg_to_operative": round(self.bullet_dmg_to_op, 1),
             "frag_dmg_to_operative": round(self.frag_dmg_to_op, 1),
+            "self_frag_dmg": round(self.self_frag_dmg_to_op, 1),
             "round_pressure_score": round(min(1.0, self.total_dmg_to_op / (1.2 * self.operative_max_hp)), 3),
             "exposed_wall_s": round(self.exposed_wall_s, 2),
             "multi_bot_exposed_share": round(self.multi_bot_exposed_s / max(0.05, self.exposed_wall_s), 3),
@@ -2851,12 +2965,12 @@ class UrbanEscapeSim:
             "op_hits": self.op_hits,
             "op_hs_rate": round(self.op_hs / max(1, self.op_hits), 3),
             "handicap_tier_next": self.handicap_tier,
-            "defender_lua_ok": ok_d,
-            "defender_lua_error": err_d,
-            "defender_lua_stats": def_vm.stats_dict(),
-            "attacker_lua_ok": ok_a,
-            "attacker_lua_error": err_a,
-            "attacker_lua_stats": att_vm.stats_dict(),
+            "defender_lua_ok": def_ok_final,
+            "defender_lua_error": def_err_final,
+            "defender_lua_stats": def_stats,
+            "attacker_lua_ok": att_ok_final,
+            "attacker_lua_error": att_err_final,
+            "attacker_lua_stats": att_stats,
             "lua_logs_def": self.lua_logs_def,
             "lua_logs_att": self.lua_logs_att,
             "bot_stats": [

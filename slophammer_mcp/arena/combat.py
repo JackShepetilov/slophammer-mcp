@@ -66,6 +66,10 @@ def apply_bot_bullet_to_operative(
         hs_cut = 0.78
         stom_cut = 0.78
         leg_cut = 0.78
+    elif exposure_profile == "limb_only":
+        hs_cut = 0.0
+        stom_cut = 0.0
+        leg_cut = 0.0
     elif exposure_profile == "upper":
         hs_cut = 0.24
         stom_cut = 0.42
@@ -375,7 +379,9 @@ def plan_grenade_throw(
             if gtype == "frag":
                 d_self = math.sqrt((det[0] - px) ** 2 + (det[1] - py) ** 2 + (det[2] - (pz + 90.0)) ** 2)
                 if d_self < 420.0 and geom.has_los(det[0], det[1], det[2] + 15.0, px, py, pz + 120.0, closed_doors=closed_doors):
-                    best_blocked = "self_too_close"
+                    # Only report self_too_close when the intended target is genuinely close (<=650cm);
+                    # a long-range throw (>650cm) bouncing off a wall back to the thrower is trajectory_blocked!
+                    best_blocked = "self_too_close" if d3 <= 650.0 else "trajectory_blocked"
                     continue
                 if ally_positions:
                     ally_hit = False
