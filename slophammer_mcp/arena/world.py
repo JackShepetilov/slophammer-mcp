@@ -814,6 +814,17 @@ class UrbanEscapeSim:
                 "ty": round(plan.detonate_pos[1], 1),
                 "tz": round(plan.detonate_pos[2], 1),
             })
+            vm_def = def_vm_holder[0]
+            if vm_def is not None:
+                ev_gt: dict[str, Any] = {
+                    "type": "bot_grenade_thrown", "bot_id": b.id, "role": b.role,
+                    "grenade_type": gt, "x": round(float(x), 1), "y": round(float(y), 1), "z": round(float(z), 1),
+                    "remaining_grenades": b.grenades,
+                }
+                if gt == "decoy":
+                    ev_gt["profile"] = profile
+                    ev_gt["delay_s"] = 0.0
+                vm_def.call_hook("on_event", self._build_defender_ctx(), ev_gt)
             return True, "ok"
 
         def can_throw_grenade(bid: Any, x: Any, y: Any, z: Any, gtype: Any = "flash") -> tuple[bool, str]:
@@ -1642,6 +1653,11 @@ class UrbanEscapeSim:
             "adaptive_handicap": True,
             "handicap_tier": self.handicap_tier,
             "round_stipend": self.round_stipend,
+            "stipend_granted": self.round_stipend,
+            "stipend_spent": min(self.round_stipend, sum(b.spent_cash for b in self.bots)),
+            "last_stipend_spent": min(self.round_stipend, sum(b.spent_cash for b in self.bots)),
+            "stipend_expired": False,
+            "effective_round_budget": int(self.ai_cash + self.round_stipend),
             "ai_cash": self.ai_cash,
             "round_time_remaining_s": round(self.round_time_remaining_s, 2),
             "auto_defuse_enabled": False,
@@ -2011,8 +2027,10 @@ class UrbanEscapeSim:
                 if self.op.alive:
                     hd, new_arm, stun = compute_frag_effect(self.geom, g.det_pos, (self.op.x, self.op.y, self.op.z), self.op.armor, closed, self.operative_dmg_mult)
                     if hd > 0.0:
-                        self.op.hp -= hd
+                        self.op.hp = max(0.0, self.op.hp - hd)
                         self.op.armor = new_arm
+                        if self.op.hp <= 0.0:
+                            self.op.alive = False
                         if g.by_player:
                             self.self_frag_dmg_to_op += hd
                         else:
@@ -2024,12 +2042,9 @@ class UrbanEscapeSim:
                                 tb_thrower.hits_landed += 1
                         self.op.stun_remaining_s = max(self.op.stun_remaining_s, stun)
                         self._emit_event({
-                            "type": "took_damage", "dmg": round(hd, 1), "hp": round(max(0.0, self.op.hp), 1),
+                            "type": "took_damage", "dmg": round(hd, 1), "hp": round(self.op.hp, 1),
                             "from_dir_yaw": round(yaw_between(self.op.x, self.op.y, dx, dy), 1), "source": "frag",
                         }, def_vm, att_vm, False, True)
-                        if self.op.hp <= 0.0:
-                            self.op.alive = False
-                            self.op.hp = 0.0
                 # Damage Bots (including friendly fire)
                 for b in self.bots:
                     if not b.alive:
@@ -2595,6 +2610,9 @@ class UrbanEscapeSim:
                                     b.weapon_id, d3, b.in_view_time_s, self.operative_dmg_mult,
                                     exposure_profile=eprof,
                                 )
+                                op.hp = max(0.0, op.hp)
+                                if op.hp <= 0.0:
+                                    op.alive = False
                                 if prev_arm > 0.0 and op.armor <= 0.0 and self.armor_broken_t is None:
                                     self.armor_broken_t = self.time_s
                                 self.total_dmg_to_op += hd
@@ -2614,12 +2632,10 @@ class UrbanEscapeSim:
                                     "distance_cm": round(d3, 1), "source": "bullet",
                                 }, def_vm, att_vm, True, False)
                                 self._emit_event({
-                                    "type": "took_damage", "dmg": round(hd, 1), "hp": round(max(0.0, op.hp), 1),
+                                    "type": "took_damage", "dmg": round(hd, 1), "hp": round(op.hp, 1),
                                     "from_dir_yaw": round(yaw_between(op.x, op.y, b.x, b.y), 1), "source": "bullet",
                                 }, def_vm, att_vm, False, True)
-                                if op.hp <= 0.0:
-                                    op.alive = False
-                                    op.hp = 0.0
+                                if not op.alive:
                                     break
                             if b.burst_shots >= EXPOSURE["burst_shot_count"]:
                                 b.burst_shots = 0
@@ -2962,6 +2978,12 @@ class UrbanEscapeSim:
 
         # Update match score, Adaptive Handicap (-2..+2), and Economy
         self._apply_round_end_economy(winner, reason)
+        self.phase = "round_won" if winner == "player" else ("round_lost" if winner == "ai" else "round_draw")
+        self._emit_event({
+            "type": "round_ended", "winner": winner, "reason": reason,
+            "intermission_active": True, "preround_freeze_active": False,
+            "next_preround_freeze_seconds": 0.0, "play_all_rounds": True,
+        }, def_vm, att_vm, True, True)
 
         def_stats = def_vm.stats_dict()
         att_stats = att_vm.stats_dict()
