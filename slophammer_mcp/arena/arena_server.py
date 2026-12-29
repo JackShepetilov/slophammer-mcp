@@ -706,12 +706,14 @@ class ArenaRoom:
                 return {
                     "ok": True,
                     "resolved": True,
+                    "status": "round_completed",
                     "round_report": _filter_report_for_role(rep, role),
                     "match_state": self.get_match_state(role),
                 }
             return {
                 "ok": True,
                 "resolved": False,
+                "status": "waiting_for_opponent",
                 "waiting_for_opponent": True,
                 "match_state": self.get_match_state(role),
             }

@@ -46,6 +46,7 @@ Your Lua 5.4 script controls high-level tactics (`0.5 s` `on_tick(ctx)` + instan
   - `cmd.look_at(x, y, z)` / `cmd.look_yaw(deg)` - sets desired look direction (obeys `260 deg/s` scan limit).
   - `cmd.set_fire_mode("auto" | "burst" | "tap" | "hold_fire")`
   - `cmd.set_target_policy("nearest_angle" | "nearest_dist" | "king_first" | "lowest_hp" [, priority_bot_id])`
+  - `cmd.reload()` -> `(ok, reason)` - tactical reload when mag is not full and reserve ammo remains (emits `1350 cm` reload sound).
 - Utility, Doors & Objectives:
   - `cmd.throw_flash(x, y, z)` / `cmd.throw_smoke(x, y, z)` / `cmd.throw_frag(x, y, z)` / `cmd.throw_decoy(x, y, z)` -> `(ok, reason)` *(shared `1.5 s` throw cooldown across all grenade types)*
   - `cmd.door_interact(door_id, "open" | "close" | "c2" | "silent_breach" | "wedge")` -> `(ok, reason)` *(requires `<= 260 cm` 2D & `|dZ| <= 180 cm`)*

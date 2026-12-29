@@ -1111,6 +1111,21 @@ class UrbanEscapeSim:
             self.directive = str(name or "")[:64]
             return True
 
+        def reload_weapon() -> tuple[bool, str]:
+            if not self.op.alive:
+                return False, "dead"
+            if self.op.reload_remaining_s > 0.0:
+                return False, "already_reloading"
+            w = WEAPONS[self.op.weapon_id]
+            if self.op.ammo_in_mag >= w.mag_size:
+                return False, "mag_full"
+            if self.op.reserve_ammo <= 0:
+                return False, "no_reserve_ammo"
+            reload_mult = 0.75 if self.op.assault_active else 1.0
+            self.op.reload_remaining_s = w.reload_s * reload_mult
+            self._emit_sound(True, "movement_heard", "reload", self.op.x, self.op.y, self.op.z, 1350.0)
+            return True, "ok"
+
         def log_msg(msg: Any) -> bool:
             if len(self.lua_logs_def) < 80:
                 self.lua_logs_def.append(f"[{self.time_s:5.1f}s] {msg}")
@@ -1472,6 +1487,21 @@ class UrbanEscapeSim:
             vm = att_vm_holder[0]
             return py_to_lua(vm.rt, res) if vm else res
 
+        def reload_weapon() -> tuple[bool, str]:
+            if not self.op.alive:
+                return False, "dead"
+            if self.op.reload_remaining_s > 0.0:
+                return False, "already_reloading"
+            w = WEAPONS[self.op.weapon_id]
+            if self.op.ammo_in_mag >= w.mag_size:
+                return False, "mag_full"
+            if self.op.reserve_ammo <= 0:
+                return False, "no_reserve_ammo"
+            reload_mult = 0.75 if self.op.assault_active else 1.0
+            self.op.reload_remaining_s = w.reload_s * reload_mult
+            self._emit_sound(True, "movement_heard", "reload", self.op.x, self.op.y, self.op.z, 1350.0)
+            return True, "ok"
+
         def log_msg(msg: Any) -> bool:
             if len(self.lua_logs_att) < 80:
                 self.lua_logs_att.append(f"[{self.time_s:5.1f}s] {msg}")
@@ -1489,6 +1519,7 @@ class UrbanEscapeSim:
             "look_yaw": look_yaw,
             "set_fire_mode": set_fire_mode,
             "set_target_policy": set_target_policy,
+            "reload": reload_weapon,
             "throw_grenade": throw_grenade,
             "throw_flash": lambda x, y, z: throw_grenade("flash", x, y, z),
             "throw_smoke": lambda x, y, z: throw_grenade("smoke", x, y, z),
