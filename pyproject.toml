@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slophammer-mcp"
+version = "1.0.0"
+description = "Open-source MCP bridge (Human vs AI) and 3D-geometry AI vs AI Arena sandbox with native UE5 .slopreplay export for Slophammer Bench"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "lupa>=2.0",
+]
+
+[project.optional-dependencies]
+irt = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+]
+
+[project.scripts]
+slophammer-arena = "slophammer_mcp.arena.arena_server:main"
+slophammer-bridge = "slophammer_mcp.bridge:main"
+
+[project.urls]
+Homepage = "https://slophammergame.com"
+Play = "https://slophammergame.com/play"
+Repository = "https://github.com/JackShepetilov/slophammer-mcp"
+
+[tool.setuptools]
+py-modules = ["slophammer_mcp_bridge"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["slophammer_mcp*"]
+
+[tool.setuptools.package-data]
+"slophammer_mcp.arena" = [
+    "OPERATIVE_LUA_API.md",
+    "data/*.json",
+    "data/*.svg",
+    "data/*.md",
+    "data/maps/*.json",
+    "data/presets/attackers/*.lua",
+    "data/presets/defenders/*.lua",
+]

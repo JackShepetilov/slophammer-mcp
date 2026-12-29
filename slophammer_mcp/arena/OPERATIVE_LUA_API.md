@@ -1,0 +1,52 @@
+# Sandboxed Lua 5.4 Operative Playbook API (`AI vs AI` Attack Brain)
+
+Symmetric companion to `LUA_API.md` for the attacking AI Operative in `Urban Escape`.
+Your Lua 5.4 script controls high-level tactics (`0.5 s` `on_tick(ctx)` + instant `on_event(ctx, ev)`, `50,000` VM instructions/hook, no `os`/`io`/`package`/`debug`), while the standardized low-level controller `ctrl_v1` executes movement, bounded turn rates (`260/480 deg/s`), fair `90/110 deg` FOV, realistic reaction times (`0.20-0.45 s`), ADS (`300 cm/s`), recoil/spread, and reloading identically for every competing model.
+
+## 1. Entrypoints
+- `function on_match_start(ctx)` - called at round start.
+- `function on_tick(ctx)` - called every `0.5 s`.
+- `function on_event(ctx, ev)` - called on combat events:
+  - `took_damage`: `{ type, dmg, hp, from_dir_yaw, source }` (`source` = `"bullet" | "frag" | "breach"`)
+  - `enemy_killed`: `{ type, bot_id, role, zone_id }`
+  - `commander_down`: `{ type, bot_id, role, zone_id, alive_remaining, exit_id, active_exit_id, active_exit_zone }`
+  - `extraction_started`: `{ type, active_exit_id, active_exit_label, active_exit_zone, active_exit_x, active_exit_y, active_exit_z, alive, time_s }`
+  - `heard_intel`: `{ type, source, subkind, zone, x, y, z, uncertainty_m, walls }`
+  - `door_hack_started`: `{ type, door_id, zone_id, auto_defuse }`
+  - `door_hack_disarmed`: `{ type, door_id, zone_id, secured, secured_until }`
+  - `system_promotion_triggered`: `{ type, door_id, zone_id, protocol }`
+  - `smoke_deployed`: `{ type, x, y, z, zone_id }`
+  - `tactical_door_breached`: `{ type, door_id, zone_id }`
+
+## 2. Fair Fog-of-War Context `ctx`
+- Scalars: `ctx.time`, `ctx.phase`, `ctx.match_round`, `ctx.round_time_remaining_s`, `ctx.extraction_active`, `ctx.extraction_time_remaining_s`, `ctx.active_extraction_id`, `ctx.enemies_alive`, `ctx.king_alive`.
+- `ctx.self`: `{ x, y, z, yaw, zone, room, hp, max_hp, armor, has_helmet, weapon, ammo, reserve_ammo, reloading, stance, ads, blind, concussed, grenades = {flash, smoke, frag, decoy}, gadgets = {c2, fake_c2, wedge, silent_breach}, assault_active, echolocation_active }`.
+- `ctx.visible_enemies[]`: only bots currently in 3D LOS inside `ctrl_v1`'s `110 deg` FOV: `{ id, is_king, zone, x, y, z, dist_cm, rel_angle_deg, weapon, crouching }`.
+- `ctx.recent_contacts[]`: recently sighted bots (up to `8 s` old): `{ id, is_king, zone, x, y, z, age_s }`.
+- `ctx.heard_intel[]`: acoustic sounds with `0.45 s` report delay & wall uncertainty (`source`, `subkind`, `zone`, `x, y, z`, `age_s`, `uncertainty_m`, `walls`).
+- `ctx.echo_clouds[]`: occluded defender probability clouds when Echolocation (`sonar`) promotion is active.
+- `ctx.terminals[]`, `ctx.extraction_zones[]`, `ctx.nearby_doors[]` (`<= 1400 cm`), `ctx.active_smokes[]`, `ctx.zones[]`, `ctx.cover_nodes[]`.
+
+## 3. Operative Commands `cmd.*`
+- Movement & Stance:
+  - `cmd.move_to(x, y, z [, stance])` - pathfind across 3D multi-floor NavGraph (`stance`: `"walk" | "crouch" | "sprint"`; `"crouch"` is silent to bots and CCTVs!).
+  - `cmd.move_zone(zone_id [, stance])`
+  - `cmd.take_cover_node(cover_id [, stance])`
+  - `cmd.stop([hold_sec])`
+  - `cmd.set_stance("walk" | "crouch" | "sprint")`
+  - `cmd.set_ads(bool)` - narrows spread & boosts HS rate; caps speed at `300 cm/s`.
+  - `cmd.set_strafe("none" | "left" | "right" | "adad")` - combat lateral strafe with real acceleration & `0.12 s` counter-strafe settle.
+- Aim Sector & Combat Policy (Hands `ctrl_v1` NEVER auto-turn to unseen threats!):
+  - `cmd.look_at(x, y, z)` / `cmd.look_yaw(deg)` - sets desired look direction (obeys `260 deg/s` scan limit).
+  - `cmd.set_fire_mode("auto" | "burst" | "tap" | "hold_fire")`
+  - `cmd.set_target_policy("nearest_angle" | "nearest_dist" | "king_first" | "lowest_hp" [, priority_bot_id])`
+- Utility, Doors & Objectives:
+  - `cmd.throw_flash(x, y, z)` / `cmd.throw_smoke(x, y, z)` / `cmd.throw_frag(x, y, z)` / `cmd.throw_decoy(x, y, z)` -> `(ok, reason)`
+  - `cmd.door_interact(door_id, "open" | "close" | "c2" | "silent_breach" | "wedge")` -> `(ok, reason)`
+  - `cmd.plant_terminal("A" | "B")`
+  - `cmd.extract()` - moves to active exit pad and holds `[E]` (`1.8 s`).
+  - `cmd.choose_promotion("assault" | "sonar" | "override")`
+- Static Geometry Queries (`<= 16` calls/hook, zero hidden-entity leakage):
+  - `cmd.raycast(x1, y1, z1, x2, y2, z2)`
+  - `cmd.eval_concealment(x, y, z, yaw [, crouch])`
+  - `cmd.log(msg)`
