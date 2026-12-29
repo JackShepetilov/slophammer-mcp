@@ -90,6 +90,7 @@ class BotState:
     grenade_type: str = ""
     grenades_thrown: int = 0
     grenade_cd_s: float = 0.0
+    throw_anim_until: float = -1.0
     last_grenade_blocked_reason: str = ""
     spent_cash: int = 0
 
@@ -794,6 +795,7 @@ class UrbanEscapeSim:
                 b.grenade_type = ""
             b.grenades_thrown += 1
             b.grenade_cd_s = GRENADES["bot_personal_cd_s"]
+            b.throw_anim_until = self.time_s + 0.45
             b.last_grenade_blocked_reason = ""
             self.active_grenades.append(
                 ActiveGrenade(
@@ -1127,7 +1129,7 @@ class UrbanEscapeSim:
             return True, "ok"
 
         def log_msg(msg: Any) -> bool:
-            if len(self.lua_logs_def) < 80:
+            if len(self.lua_logs_def) < 250:
                 self.lua_logs_def.append(f"[{self.time_s:5.1f}s] {msg}")
             return True
 
@@ -1358,6 +1360,7 @@ class UrbanEscapeSim:
                 return False, plan.reason
             self.op.grenades[gt] -= 1
             self.op.grenade_cd_s = 1.5
+            self.op.refire_cd_s = max(self.op.refire_cd_s, 0.45)
             self.active_grenades.append(
                 ActiveGrenade(
                     gtype=gt, by_player=True, thrower_id="operative",
@@ -1503,7 +1506,7 @@ class UrbanEscapeSim:
             return True, "ok"
 
         def log_msg(msg: Any) -> bool:
-            if len(self.lua_logs_att) < 80:
+            if len(self.lua_logs_att) < 250:
                 self.lua_logs_att.append(f"[{self.time_s:5.1f}s] {msg}")
             return True
 
@@ -2573,7 +2576,7 @@ class UrbanEscapeSim:
                     "exposure_duration_s": round(b.in_view_time_s, 2), "duration_s": round(b.in_view_time_s, 2),
                     "distance_cm": round(d3, 1), "dz": round(op.z - b.z, 1), "player_crouching": op.is_crouching,
                 }, def_vm, att_vm, True, False)
-            if b.combat_profile != "hold_fire" and b.stun_remaining_s <= 0.0 and not (b.look_force and self.time_s < b.look_until):
+            if b.combat_profile != "hold_fire" and b.stun_remaining_s <= 0.0 and self.time_s >= b.throw_anim_until and not (b.look_force and self.time_s < b.look_until):
                 flank_m, is_rear = compute_flank_mult(op.yaw, op.x, op.y, b.x, b.y)
                 active_threat_bots.append((b, d3, body_f, flank_m, is_rear, prof))
 
