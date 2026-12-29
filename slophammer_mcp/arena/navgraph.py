@@ -271,6 +271,8 @@ class NavGraph:
         sx, sy, sz = self.nodes[s_idx]
         best_u = s_idx
         best_d2 = (sx - goal[0]) ** 2 + (sy - goal[1]) ** 2 + ((sz - goal[2]) * 3.0) ** 2
+        best_door_u = -1
+        best_door_score = 1e18
 
         open_heap: list[tuple[float, int]] = [(0.0, s_idx)]
         g_score: dict[int, float] = {s_idx: 0.0}
@@ -300,6 +302,12 @@ class NavGraph:
                 if v in closed:
                     continue
                 if door_id and impassable_doors and door_id in impassable_doors:
+                    vx, vy, vz = self.nodes[v]
+                    rem_h = math.sqrt((vx - goal[0]) ** 2 + (vy - goal[1]) ** 2 + ((vz - goal[2]) * 3.0) ** 2)
+                    dscore = gu + cost + rem_h
+                    if dscore < best_door_score:
+                        best_door_score = dscore
+                        best_door_u = u
                     continue
                 extra = closed_door_penalty_cm if (door_id and closed_unlocked_doors and door_id in closed_unlocked_doors) else 0.0
                 ng = gu + cost + extra
@@ -310,14 +318,18 @@ class NavGraph:
                     h = math.sqrt((vx - gx) ** 2 + (vy - gy) ** 2 + (vz - gz) ** 2)
                     heapq.heappush(open_heap, (ng + h, v))
 
-        if allow_partial and best_u != s_idx:
-            path = []
-            cur = best_u
-            while cur in came_from:
-                path.append(self.nodes[cur])
-                cur = came_from[cur]
-            path.reverse()
-            return path
+        if allow_partial:
+            # Prefer walking up to the locked/wedged doorway leading toward goal (so breach reach works!)
+            # rather than pressing against a solid brick wall closer to goal in Euclidean distance.
+            target_u = best_door_u if best_door_u != -1 else best_u
+            if target_u != s_idx:
+                path = []
+                cur = target_u
+                while cur in came_from:
+                    path.append(self.nodes[cur])
+                    cur = came_from[cur]
+                path.reverse()
+                return path
         return []
 
     def path_length(self, path: list[tuple[float, float, float]], start: tuple[float, float, float]) -> float:

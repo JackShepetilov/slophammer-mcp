@@ -360,10 +360,9 @@ def plan_grenade_throw(
     g_abs = abs(GRENADES["gravity_cms2"] * (GRENADES["smoke_gravity_scale"] if gtype == "smoke" else 1.0))
     passes: list[tuple[float, bool]] = [
         (GRENADES["throw_speed_cms"], False),
+        (GRENADES["throw_speed_soft_cms"], False),
         (GRENADES["throw_speed_cms"], True),
     ]
-    if gtype != "smoke":
-        passes.append((GRENADES["throw_speed_soft_cms"], False))
 
     best_blocked = "trajectory_blocked"
     for spd, high in passes:

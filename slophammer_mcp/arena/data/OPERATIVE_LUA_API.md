@@ -25,7 +25,13 @@ Your Lua 5.4 script controls high-level tactics (`0.5 s` `on_tick(ctx)` + instan
 - `ctx.recent_contacts[]`: recently sighted living bots (up to `8 s` old; dead bots are immediately removed): `{ id, is_king, zone, x, y, z, age_s }`.
 - `ctx.heard_intel[]`: acoustic sounds with `0.45 s` report delay & wall uncertainty (`source`, `subkind`, `zone`, `x, y, z`, `age_s`, `uncertainty_m`, `walls`).
 - `ctx.echo_clouds[]`: occluded defender probability clouds when Echolocation (`sonar`) promotion is active (`<= 2400 cm` hipfire, `<= 4440 cm` inside `18 deg` ADS cone, `<= 1728 cm` peripheral while ADS; `is_king` is `true` only on direct `walls == 0` LOS, always `false` through walls): `{ x, y, z, dist_cm, walls, is_king }`.
-- `ctx.terminals[]`, `ctx.extraction_zones[]`, `ctx.nearby_doors[]` (`<= 1200 cm` with LOS or `<= 320 cm`), `ctx.active_smokes[]`, `ctx.zones[]`, `ctx.cover_nodes[]`.
+- `ctx.terminals[]`: `{ id ("A"|"B"), zone, status ("idle"|"hacking"|"secured"|"unlocked"), hack_remaining_s, x, y, z }` *(an active unpaused terminal hack pauses the main `135 s` round timer; locking that terminal's room pauses both the hack countdown and the timer while sealed)*.
+- `ctx.extraction_zones[]`: `{ id, zone, active, x, y, z }`.
+- `ctx.nearby_doors[]` (`<= 1200 cm` with LOS or `<= 320 cm`): `{ id, room, state ("open"|"closed"|"locked"|"wedged"|"breach_armed"|"breached"), x, y, z, dist_cm }`.
+- `ctx.active_smokes[]`: `{ x, y, z, radius_cm }`.
+- `ctx.zones[]`: `{ id, name, elevation_m, x, y, z, radius }`.
+- `ctx.cover_nodes[]`: `{ id, zone, room, group, x, y, z, px, py, pz, nx, ny, low, peek_over, peek_right, sees_doors, sees_zones, gated_zones }`.
+- Economy note: `your_cash` is capped at `$8,000` (and adaptive `handicap_tier` `-2..+2` adjusts round income). Self-inflicted frag damage is reported separately as `self_frag_dmg` in the attacker round report.
 
 ## 3. Operative Commands `cmd.*`
 - Movement & Stance:
@@ -47,6 +53,6 @@ Your Lua 5.4 script controls high-level tactics (`0.5 s` `on_tick(ctx)` + instan
   - `cmd.extract()` - moves to active exit pad and holds `[E]` (`1.8 s`).
   - `cmd.choose_promotion("assault" | "sonar" | "override")` - pre-select promotion protocol BEFORE terminal hack completes (default `"assault"`; calling inside `system_promotion_triggered` is too late because the promotion is already applied).
 - Static Geometry Queries (`<= 16` calls/hook, zero hidden-entity leakage):
-  - `cmd.raycast(x1, y1, z1, x2, y2, z2)`
+  - `cmd.raycast(x1, y1, z1, x2, y2, z2)` -> returns table `{ hit, dist_cm, x, y, z, surface_type, door_id }` (or `(false, "budget_exceeded")`).
   - `cmd.eval_concealment(x, y, z, yaw [, crouch])`
   - `cmd.log(msg)`

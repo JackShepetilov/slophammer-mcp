@@ -67,7 +67,7 @@ def discover_presets(data_dir: Path) -> dict[str, dict[str, Path]]:
 
 def _detect_lua_hooks(script: str) -> list[str]:
     hooks = []
-    for name in ("on_match_start", "on_round_start", "on_tick", "on_event", "on_round_end"):
+    for name in ("on_match_start", "on_round_start", "on_reload", "on_tick", "on_event", "on_round_end"):
         if f"function {name}" in script or f"{name} =" in script or f"{name}=" in script:
             hooks.append(name)
     return hooks
@@ -178,6 +178,13 @@ def _validate_defender_plan(bots_in: list[dict[str, Any]], budget: int) -> tuple
     return True, "ok", norm_bots, cost, warnings
 
 
+def _trim_logs_head_tail(logs: list[str], head: int = 12, tail: int = 38) -> list[str]:
+    if len(logs) <= head + tail:
+        return list(logs)
+    omitted = len(logs) - head - tail
+    return list(logs[:head]) + [f"... ({omitted} middle log lines omitted) ..."] + list(logs[-tail:])
+
+
 def _filter_report_for_role(rep: dict[str, Any], role: str) -> dict[str, Any]:
     """Strictly filter post-round telemetry so neither agent sees the opponent's internals."""
     common = {
@@ -212,7 +219,7 @@ def _filter_report_for_role(rep: dict[str, Any], role: str) -> dict[str, Any]:
                 "your_lua_ok": rep["attacker_lua_ok"],
                 "your_lua_error": rep["attacker_lua_error"],
                 "your_lua_stats": rep["attacker_lua_stats"],
-                "your_lua_logs": rep.get("lua_logs_att", [])[-30:],
+                "your_lua_logs": _trim_logs_head_tail(rep.get("lua_logs_att", [])),
             }
         )
     else:
@@ -222,7 +229,7 @@ def _filter_report_for_role(rep: dict[str, Any], role: str) -> dict[str, Any]:
                 "your_lua_ok": rep["defender_lua_ok"],
                 "your_lua_error": rep["defender_lua_error"],
                 "your_lua_stats": rep["defender_lua_stats"],
-                "your_lua_logs": rep.get("lua_logs_def", [])[-30:],
+                "your_lua_logs": _trim_logs_head_tail(rep.get("lua_logs_def", [])),
                 "bot_stats": rep["bot_stats"],
             }
         )
@@ -242,6 +249,7 @@ class SideSlot:
     plan: Any = None
     ready_for_round: int = 0
     ready_round_marker: int = 0
+    last_committed_round: int = 0
 
 
 class ArenaRoom:
@@ -647,6 +655,7 @@ class ArenaRoom:
             target_round = self.current_round
             me.ready_for_round = target_round
             me.ready_round_marker = target_round
+            me.last_committed_round = target_round
 
             opp_role = "defender" if role == "attacker" else "attacker"
             opp = self.sides[opp_role]
@@ -676,7 +685,15 @@ class ArenaRoom:
         with self._cond:
             self.mark_activity(role)
             me = self.sides[role]
-            target_round = int(after_round) if int(after_round) > 0 else max(1, me.ready_round_marker or self.current_round)
+            # after_round=N means "wait for round N+1" (strictly after N).
+            # When omitted (0), wait for the round this side last committed (never missing an
+            # already-resolved round that finished between commit_ready and wait_for_round!).
+            if int(after_round) > 0:
+                target_round = int(after_round) + 1
+            elif me.last_committed_round > 0:
+                target_round = me.last_committed_round
+            else:
+                target_round = max(1, self.current_round)
             deadline = time.monotonic() + max(0.5, min(30.0, float(timeout_s)))
             while len(self.round_reports) < target_round and not self.match_finished:
                 rem = deadline - time.monotonic()

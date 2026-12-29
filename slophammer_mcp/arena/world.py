@@ -1099,7 +1099,7 @@ class UrbanEscapeSim:
             return True
 
         def log_msg(msg: Any) -> bool:
-            if len(self.lua_logs_def) < 40:
+            if len(self.lua_logs_def) < 80:
                 self.lua_logs_def.append(f"[{self.time_s:5.1f}s] {msg}")
             return True
 
@@ -1449,7 +1449,7 @@ class UrbanEscapeSim:
             return py_to_lua(vm.rt, res) if vm else res
 
         def log_msg(msg: Any) -> bool:
-            if len(self.lua_logs_att) < 40:
+            if len(self.lua_logs_att) < 80:
                 self.lua_logs_att.append(f"[{self.time_s:5.1f}s] {msg}")
             return True
 
@@ -1487,12 +1487,32 @@ class UrbanEscapeSim:
         king_alive = any(b.alive and b.is_king for b in self.bots)
         defuser_dist = 9999.0
         defuse_state = "idle"
+        defuse_blocked_reason = ""
         if self.defuser_bot_id and self.defuser_bot_id in self.bots_by_id:
             db = self.bots_by_id[self.defuser_bot_id]
-            if db.alive and db.defuse_terminal_id in self.terminals:
+            if not db.alive:
+                defuse_state = "blocked"
+                defuse_blocked_reason = "no_alive_defuser"
+            elif db.defuse_terminal_id in self.terminals:
                 t = self.terminals[db.defuse_terminal_id]
                 defuser_dist = math.hypot(db.x - t.x, db.y - t.y)
-                defuse_state = "defusing" if db.defuse_progress_s > 0.0 else "moving"
+                if db.defuse_progress_s > 0.0:
+                    defuse_state = "defusing"
+                else:
+                    # Check if a locked/wedged door blocks full reachability to the terminal
+                    full_p = self.nav.find_path(
+                        (db.x, db.y, db.z), (t.x, t.y, t.z),
+                        impassable_doors=self._impassable_doors(),
+                        allow_partial=False,
+                    )
+                    if not full_p and defuser_dist > OBJECTIVES["terminal_disarm_cm"]:
+                        defuse_state = "blocked"
+                        defuse_blocked_reason = "room_locked"
+                    elif not db.path and defuser_dist > OBJECTIVES["terminal_disarm_cm"]:
+                        defuse_state = "blocked"
+                        defuse_blocked_reason = "path_stuck"
+                    else:
+                        defuse_state = "moving"
 
         # Contacts (fog-of-war filtered)
         contacts_list = []
@@ -1634,6 +1654,7 @@ class UrbanEscapeSim:
             "defuse_progress": round(self.bots_by_id[self.defuser_bot_id].defuse_progress_s / OBJECTIVES["terminal_disarm_s"], 2) if self.defuser_bot_id in self.bots_by_id else 0.0,
             "defuser_distance_cm": round(defuser_dist, 1),
             "defuse_state": defuse_state,
+            "defuse_blocked_reason": defuse_blocked_reason,
             "enemies_alive": len(alive_bots),
             "enemies_killed": 6 - len(alive_bots),
             "enemies_total": 6,
@@ -1955,6 +1976,8 @@ class UrbanEscapeSim:
                             self._emit_event({
                                 "type": "grenade_spotted", "bot_id": b.id, "role": b.role,
                                 "grenade_type": "flash", "x": round(g.pos[0], 1), "y": round(g.pos[1], 1), "z": round(g.pos[2], 1),
+                                "zone_id": self.geom.zone_at(g.pos[0], g.pos[1], g.pos[2]),
+                                "bot_zone_id": self.geom.zone_at(b.x, b.y, b.z),
                                 "distance_cm": round(d_fl, 1), "remaining_s": round(g.det_t - self.time_s, 2),
                                 "reaction_delay_s": GRENADES["flash_turn_react_s"],
                             }, def_vm, att_vm, True, False)
@@ -1995,6 +2018,10 @@ class UrbanEscapeSim:
                         else:
                             self.total_dmg_to_op += hd
                             self.frag_dmg_to_op += hd
+                            tb_thrower = self.bots_by_id.get(g.thrower_id)
+                            if tb_thrower is not None:
+                                tb_thrower.dmg_dealt += hd
+                                tb_thrower.hits_landed += 1
                         self.op.stun_remaining_s = max(self.op.stun_remaining_s, stun)
                         self._emit_event({
                             "type": "took_damage", "dmg": round(hd, 1), "hp": round(max(0.0, self.op.hp), 1),
@@ -2703,10 +2730,16 @@ class UrbanEscapeSim:
             reason = "extraction_wipe" if self.extraction_active else "regicide_wipe"
             return "player", reason
 
-        # Terminal planting by operative
+        # Terminal planting by operative (requires 3D LOS so planting cannot happen through walls/closed doors)
+        closed_obj = self._closed_doors()
         if op.cmd.want_plant_terminal in self.terminals:
             t = self.terminals[op.cmd.want_plant_terminal]
-            if t.status == "idle" and math.hypot(op.x - t.x, op.y - t.y) <= OBJECTIVES["terminal_interact_cm"] and abs(op.z - t.z) <= 180.0:
+            if (
+                t.status == "idle"
+                and math.hypot(op.x - t.x, op.y - t.y) <= OBJECTIVES["terminal_interact_cm"]
+                and abs(op.z - t.z) <= 180.0
+                and self.geom.has_los(op.x, op.y, op.eye_z, t.x, t.y, t.z + 90.0, closed_doors=closed_obj)
+            ):
                 op.plant_terminal_id = t.id
                 op.plant_progress_s += dt
                 if op.plant_progress_s >= OBJECTIVES["terminal_plant_s"]:
@@ -2754,13 +2787,17 @@ class UrbanEscapeSim:
                             op.breach_credit += 450
                         self._emit_event({"type": "system_promotion_triggered", "door_id": t.id, "zone_id": t.zone, "protocol": proto}, def_vm, att_vm, True, True)
 
-        # Bot defusing
+        # Bot defusing (requires 3D LOS so disarming cannot happen through walls or wedged/locked doors!)
         if self.defuser_bot_id and self.defuser_bot_id in self.bots_by_id:
             db = self.bots_by_id[self.defuser_bot_id]
             if db.alive and db.defuse_terminal_id in self.terminals:
                 t = self.terminals[db.defuse_terminal_id]
                 if t.status == "hacking" and db.blind_remaining_s <= 0.1 and db.active_action != "combat":
-                    if math.hypot(db.x - t.x, db.y - t.y) <= OBJECTIVES["terminal_disarm_cm"] and abs(db.z - t.z) <= 180.0:
+                    if (
+                        math.hypot(db.x - t.x, db.y - t.y) <= OBJECTIVES["terminal_disarm_cm"]
+                        and abs(db.z - t.z) <= 180.0
+                        and self.geom.has_los(db.x, db.y, db.eye_z, t.x, t.y, t.z + 90.0, closed_doors=closed_obj)
+                    ):
                         db.defuse_progress_s += dt
                         if db.defuse_progress_s >= OBJECTIVES["terminal_disarm_s"]:
                             t.status = "secured"

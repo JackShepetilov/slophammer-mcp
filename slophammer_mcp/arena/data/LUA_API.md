@@ -57,7 +57,7 @@ Your Lua script executes inside the game simulation at deterministic speed (`0.5
 - `player_fake_c2_triggered` (`ev.door_id`, `ev.room_id`)
 - `tactical_door_feint_fizzled` (`ev.door_id`, `ev.room_id`)
 - `ai_fortress_changed` (`ev.active`, `ev.room_id`)
-- `player_exposure` (`ev.phase = "start"|"update"|"end"`, `ev.bot_id`, `ev.role`, `ev.zone_id`, `ev.bot_zone_id`, `ev.visible_fraction:num`, `ev.exposure_profile = "head_only"|"upper"|"full"`, `ev.exposure_duration_s:num`, `ev.duration_s:num`, `ev.distance_cm:num`, `ev.dz:num`, `ev.player_crouching:bool`)
+- `player_exposure` (`ev.phase = "start"|"update"|"end"`, `ev.bot_id`, `ev.role`, `ev.zone_id`, `ev.bot_zone_id`, `ev.visible_fraction:num`, `ev.exposure_profile = "head_only"|"upper"|"limb_only"|"full"`, `ev.exposure_duration_s:num`, `ev.duration_s:num`, `ev.distance_cm:num`, `ev.dz:num`, `ev.player_crouching:bool`)
 - `bot_hit_player` (`ev.bot_id`, `ev.role`, `ev.weapon`, `ev.zone_id`, `ev.distance_cm:num`, `ev.source = "bullet"|"grenade"`) — fair firing/splash hit sensor (strictly no `dmg`, `remaining_hp`, `hit_zone`, `headshot`, or `armored` leak)
 - `bot_aimed_at` (`ev.bot_id`, `ev.role`, `ev.zone_id`, `ev.rel_angle_deg:num`) — Roguelite `sixth_sense` module warning when the player aims at a bot outside its FOV (zero auto-turn)
 - `bot_adrenaline` (`ev.bot_id`, `ev.role`, `ev.zone_id`, `ev.duration_s:num`) — Roguelite `adrenaline_break` module trigger when a bot takes `>= 40` dmg in `2 s` or drops below `40 HP` (`12 s` CD; zero auto-retreat)
