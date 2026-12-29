@@ -1570,6 +1570,10 @@ def make_handler(room: ArenaRoom) -> type[BaseHTTPRequestHandler]:
             if len(parts) == 4 and parts[0] == "r" and parts[1] in ("attacker", "defender"):
                 role, tok, tool_name = parts[1], parts[2], parts[3]
                 if not room.auth_role(role, tok):
+                    try:
+                        self._read_json_body()
+                    except Exception:
+                        pass
                     self._send_json(403, {"ok": False, "error": "Invalid role token."})
                     return
                 try:
@@ -1591,6 +1595,10 @@ def make_handler(room: ArenaRoom) -> type[BaseHTTPRequestHandler]:
             if len(parts) == 3 and parts[0] == "mcp" and parts[1] in ("attacker", "defender"):
                 role, tok = parts[1], parts[2]
                 if not room.auth_role(role, tok):
+                    try:
+                        self._read_json_body()
+                    except Exception:
+                        pass
                     self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Invalid role token"}})
                     return
                 try:

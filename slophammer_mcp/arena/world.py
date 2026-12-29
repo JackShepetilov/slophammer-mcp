@@ -146,6 +146,8 @@ class BotState:
 
     # Telemetry
     dmg_dealt: float = 0.0
+    bullet_dmg_dealt: float = 0.0
+    frag_dmg_dealt: float = 0.0
     hits_landed: int = 0
     hp_dmg_taken: float = 0.0
     hs_dmg_taken: float = 0.0
@@ -1391,10 +1393,19 @@ class UrbanEscapeSim:
             if a == "silent_breach" and d.state in ("locked", "closed", "wedged"):
                 if self.op.gadgets.get("silent_breach", 0) <= 0:
                     return False, "no_silent_breach"
+                old_st = d.state
                 self.op.gadgets["silent_breach"] -= 1
                 d.state = "open"
                 d.has_wedge = False
                 d.silent_breach_immune_until = self.time_s + OBJECTIVES["door_silent_breach_immunity_s"]
+                # UE5 LUA_API.md parity: electronic Locked -> Open emits tactical_door_changed!
+                if old_st == "locked":
+                    vm_d = self._active_def_vm
+                    if vm_d is not None:
+                        self._emit_event({
+                            "type": "tactical_door_changed", "door_id": d.id, "room_id": d.room,
+                            "old_state": old_st, "new_state": "open",
+                        }, vm_d, None, True, False)
                 return True, "ok"
             if a == "wedge" and d.state in ("open", "closed"):
                 if self.op.gadgets.get("wedge", 0) <= 0:
@@ -1963,6 +1974,7 @@ class UrbanEscapeSim:
                                 b.stun_remaining_s = max(b.stun_remaining_s, 1.8)
                                 if b.hp <= 0.0:
                                     self._on_bot_killed(b, def_vm, att_vm)
+                    self._emit_event({"type": "tactical_door_changed", "door_id": d.id, "room_id": d.room, "old_state": "breach_armed", "new_state": "breached"}, def_vm, att_vm, True, False)
                     self._emit_event({"type": "tactical_door_breached", "door_id": d.id, "room_id": d.room}, def_vm, att_vm, True, True)
 
     def _step_grenades_and_smokes(self, dt: float, def_vm: SandboxedLuaVM | None, att_vm: SandboxedLuaVM | None) -> None:
@@ -2039,6 +2051,7 @@ class UrbanEscapeSim:
                             tb_thrower = self.bots_by_id.get(g.thrower_id)
                             if tb_thrower is not None:
                                 tb_thrower.dmg_dealt += hd
+                                tb_thrower.frag_dmg_dealt += hd
                                 tb_thrower.hits_landed += 1
                         self.op.stun_remaining_s = max(self.op.stun_remaining_s, stun)
                         self._emit_event({
@@ -2620,6 +2633,7 @@ class UrbanEscapeSim:
                                 if op.extract_progress_s > 0.0 or op.plant_progress_s > 0.0:
                                     self.channel_under_fire_dmg += hd
                                 b.dmg_dealt += hd
+                                b.bullet_dmg_dealt += hd
                                 b.hits_landed += 1
                                 self.tracers_frame.append({
                                     "by": "bot", "hit": True, "hs": is_hs,
@@ -2733,6 +2747,21 @@ class UrbanEscapeSim:
         self._emit_event(ev_kd, def_vm, att_vm, True, True)
         self._emit_event(ev_ex, def_vm, att_vm, True, True)
 
+    def _has_terminal_access(self, x: float, y: float, floor_z: float, eye_z: float, t: TerminalState, max_dist_cm: float, closed_doors: set[str]) -> bool:
+        """Check distance + 3D LOS to a 65 cm standoff in front of the terminal pedestal.
+
+        Stopping 65 cm short avoids false self-occlusion by the terminal's own static console
+        AABB while still blocking interaction through walls, ceilings, or wedged/locked doors.
+        """
+        d2 = math.hypot(x - t.x, y - t.y)
+        if d2 > max_dist_cm or abs(floor_z - t.z) > 180.0:
+            return False
+        if d2 <= 75.0:
+            return True
+        ux, uy = (t.x - x) / d2, (t.y - y) / d2
+        sx, sy = t.x - ux * 65.0, t.y - uy * 65.0
+        return self.geom.has_los(x, y, eye_z, sx, sy, t.z + 115.0, closed_doors=closed_doors)
+
     def _step_objectives_and_timers(self, dt: float, def_vm: SandboxedLuaVM | None, att_vm: SandboxedLuaVM | None) -> tuple[str, str] | None:
         """Advance terminals, defuse, extraction, and round timers. Returns (winner, reason) if round ends."""
         op = self.op
@@ -2746,15 +2775,14 @@ class UrbanEscapeSim:
             reason = "extraction_wipe" if self.extraction_active else "regicide_wipe"
             return "player", reason
 
-        # Terminal planting by operative (requires 3D LOS so planting cannot happen through walls/closed doors)
+        # Terminal planting by operative (requires clear standoff LOS so walls/wedged doors block,
+        # without the terminal console's own pedestal AABB blocking valid adjacent plants)
         closed_obj = self._closed_doors()
         if op.cmd.want_plant_terminal in self.terminals:
             t = self.terminals[op.cmd.want_plant_terminal]
             if (
                 t.status == "idle"
-                and math.hypot(op.x - t.x, op.y - t.y) <= OBJECTIVES["terminal_interact_cm"]
-                and abs(op.z - t.z) <= 180.0
-                and self.geom.has_los(op.x, op.y, op.eye_z, t.x, t.y, t.z + 90.0, closed_doors=closed_obj)
+                and self._has_terminal_access(op.x, op.y, op.z, op.eye_z, t, OBJECTIVES["terminal_interact_cm"], closed_obj)
             ):
                 op.plant_terminal_id = t.id
                 op.plant_progress_s += dt
@@ -2809,11 +2837,7 @@ class UrbanEscapeSim:
             if db.alive and db.defuse_terminal_id in self.terminals:
                 t = self.terminals[db.defuse_terminal_id]
                 if t.status == "hacking" and db.blind_remaining_s <= 0.1 and db.active_action != "combat":
-                    if (
-                        math.hypot(db.x - t.x, db.y - t.y) <= OBJECTIVES["terminal_disarm_cm"]
-                        and abs(db.z - t.z) <= 180.0
-                        and self.geom.has_los(db.x, db.y, db.eye_z, t.x, t.y, t.z + 90.0, closed_doors=closed_obj)
-                    ):
+                    if self._has_terminal_access(db.x, db.y, db.z, db.eye_z, t, OBJECTIVES["terminal_disarm_cm"], closed_obj):
                         db.defuse_progress_s += dt
                         if db.defuse_progress_s >= OBJECTIVES["terminal_disarm_s"]:
                             t.status = "secured"
@@ -2933,6 +2957,7 @@ class UrbanEscapeSim:
         att_vm.set_static_ctx_fields({"zones": self.geom.zones, "cover_nodes": self.geom.cover_nodes})
         def_vm_holder[0] = def_vm
         att_vm_holder[0] = att_vm
+        self._active_def_vm = def_vm
 
         ok_d, err_d = def_vm.load_script(defender_lua)
         ok_a, err_a = att_vm.load_script(attacker_lua)
@@ -3036,6 +3061,7 @@ class UrbanEscapeSim:
                 {
                     "id": b.id, "role": b.role, "is_king": b.is_king, "weapon": b.weapon_id,
                     "alive": b.alive, "hp": round(b.hp, 1), "dmg_dealt": round(b.dmg_dealt, 1),
+                    "bullet_dmg_dealt": round(b.bullet_dmg_dealt, 1), "frag_dmg_dealt": round(b.frag_dmg_dealt, 1),
                     "hits_landed": b.hits_landed, "death_t": round(b.death_t, 2),
                 }
                 for b in self.bots
