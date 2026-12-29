@@ -189,7 +189,8 @@ def build_slopreplay_bytes(
         rnum = int(meta.get("round", idx))
         winner = str(meta.get("winner", rep.get("winner", "draw")))
         reason = str(meta.get("reason", rep.get("reason", "unknown")))
-        dur = float(frames[-1]["t"]) if frames else 0.0
+        linger_s = 1.8 if frames else 0.0
+        dur = (float(frames[-1]["t"]) + linger_s) if frames else 0.0
 
         buf += struct.pack("<i", rnum)
         buf += _pack_fstring(reason)
@@ -229,7 +230,36 @@ def build_slopreplay_bytes(
         num_proj_frames = 0
         prev_pos: dict[int, tuple[float, float, float, float]] = {}
 
-        for fr in frames:
+        def _is_forward_sprint(vx_: float, vy_: float, yaw_deg_: float, speed_thresh: float) -> bool:
+            spd_ = math.hypot(vx_, vy_)
+            if spd_ <= speed_thresh:
+                return False
+            rad_ = math.radians(yaw_deg_)
+            fwd_dot_ = (vx_ / spd_) * math.cos(rad_) + (vy_ / spd_) * math.sin(rad_)
+            return fwd_dot_ >= 0.707
+
+        # Append +1.8s post-round linger frames (18 frames at 10 Hz) so death ragdolls fall and settle visibly!
+        padded_frames = list(frames)
+        if frames:
+            last_fr = frames[-1]
+            last_t = float(last_fr["t"])
+            for step_i in range(1, 19):
+                hold_op = dict(last_fr["op"])
+                hold_op["shoot"] = False
+                hold_bots = []
+                for b_item in last_fr.get("bots", []):
+                    hb = dict(b_item)
+                    hb["shoot"] = False
+                    hold_bots.append(hb)
+                padded_frames.append({
+                    "t": round(last_t + step_i * 0.10, 2),
+                    "op": hold_op,
+                    "bots": hold_bots,
+                    "grens": [],
+                    "tracers": [],
+                })
+
+        for fr in padded_frames:
             t = float(fr["t"])
             # Slot 0: Operative (capsule center Z ~ feet + 90 cm in UE5 Character)
             op = fr["op"]
@@ -240,22 +270,23 @@ def build_slopreplay_bytes(
                 dt = max(0.01, t - pt)
                 vx, vy, vz = (ox - px) / dt, (oy - py) / dt, (oz - pz) / dt
             prev_pos[0] = (t, ox, oy, oz)
-            fl = FLAG_IS_PLAYER | (FLAG_ALIVE if op.get("alive", True) else FLAG_DEAD)
-            if op.get("crouch"):
+            op_alive = bool(op.get("alive", True)) and float(op.get("hp", 0)) > 0.0
+            fl = FLAG_IS_PLAYER | (FLAG_ALIVE if op_alive else FLAG_DEAD)
+            if op_alive and op.get("crouch"):
                 fl |= FLAG_CROUCHED
-            if math.hypot(vx, vy) > 540.0:
+            if op_alive and not op.get("crouch") and not op.get("ads") and not op.get("shoot") and _is_forward_sprint(vx, vy, float(op.get("yaw", 0.0)), 490.0):
                 fl |= FLAG_SPRINTING
-            if op.get("ads"):
+            if op_alive and op.get("ads"):
                 fl |= FLAG_AIMING_ADS
-            if op.get("shoot"):
+            if op_alive and op.get("shoot"):
                 fl |= FLAG_FIRING
-            if float(op.get("blind", 0.0)) > 0.15:
+            if op_alive and float(op.get("blind", 0.0)) > 0.15:
                 fl |= FLAG_FLASHED
             actor_frames_bytes += _pack_actor_frame(
                 t, 0, get_w_idx(op.get("w", "x13")),
-                float(op.get("hp", 0)), float(op.get("arm", 0)),
+                float(op.get("hp", 0)) if op_alive else 0.0, float(op.get("arm", 0)),
                 ox, oy, oz, float(op.get("yaw", 0.0)), 0.0,
-                vx, vy, vz, fl,
+                vx if op_alive else 0.0, vy if op_alive else 0.0, vz if op_alive else 0.0, fl,
             )
             num_actor_frames += 1
 
@@ -269,22 +300,23 @@ def build_slopreplay_bytes(
                     dt = max(0.01, t - pt)
                     bvx, bvy, bvz = (bx - px) / dt, (by - py) / dt, (bz - pz) / dt
                 prev_pos[sl] = (t, bx, by, bz)
-                bfl = FLAG_ALIVE if b.get("alive", True) else FLAG_DEAD
+                b_alive = bool(b.get("alive", True)) and float(b.get("hp", 0)) > 0.0
+                bfl = FLAG_ALIVE if b_alive else FLAG_DEAD
                 if b.get("king"):
                     bfl |= FLAG_IS_KING
-                if b.get("crouch"):
+                if b_alive and b.get("crouch"):
                     bfl |= FLAG_CROUCHED
-                if math.hypot(bvx, bvy) > 520.0:
+                if b_alive and not b.get("crouch") and not b.get("shoot") and _is_forward_sprint(bvx, bvy, float(b.get("yaw", 0.0)), 490.0):
                     bfl |= FLAG_SPRINTING
-                if b.get("shoot"):
+                if b_alive and b.get("shoot"):
                     bfl |= FLAG_FIRING
-                if float(b.get("blind", 0.0)) > 0.15:
+                if b_alive and float(b.get("blind", 0.0)) > 0.15:
                     bfl |= FLAG_FLASHED
                 actor_frames_bytes += _pack_actor_frame(
                     t, sl, get_w_idx(b.get("w", "x13")),
-                    float(b.get("hp", 0)), float(b.get("arm", 0)),
+                    float(b.get("hp", 0)) if b_alive else 0.0, float(b.get("arm", 0)),
                     bx, by, bz, float(b.get("yaw", 0.0)), 0.0,
-                    bvx, bvy, bvz, bfl,
+                    bvx if b_alive else 0.0, bvy if b_alive else 0.0, bvz if b_alive else 0.0, bfl,
                 )
                 num_actor_frames += 1
 
@@ -319,6 +351,28 @@ def build_slopreplay_bytes(
             if kind == "enemy_killed":
                 tslot = bot_id_to_slot.get(str(ev.get("bot_id", "")), 255)
                 evs.append((et, EV_KILL, 0, tslot, (0, 0, 0), (0, 0, 0), 0.0, 6, 0, str(ev.get("role", "")), str(ev.get("zone_id", ""))))
+            elif kind == "grenade_throw":
+                by_pl = bool(ev.get("by_player", False))
+                sub = 0 if by_pl else bot_id_to_slot.get(str(ev.get("thrower_id", "")), 255)
+                glabel = str(ev.get("grenade_type", "frag")).lower()
+                evs.append((
+                    et, EV_GRENADE_THROW, sub, 255,
+                    (float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("z", 0))),
+                    (float(ev.get("tx", 0)), float(ev.get("ty", 0)), float(ev.get("tz", 0))),
+                    0.0, 4 if by_pl else 0, GRENADE_KIND_ID.get(glabel, 0), glabel, "",
+                ))
+            elif kind == "grenade_detonate":
+                by_pl = bool(ev.get("by_player", False))
+                sub = 0 if by_pl else bot_id_to_slot.get(str(ev.get("thrower_id", "")), 255)
+                glabel = str(ev.get("grenade_type", "frag")).lower()
+                evs.append((
+                    et, EV_GRENADE_DETONATE, sub, 255,
+                    (float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("z", 0))),
+                    (0, 0, 0), 0.0, 4 if by_pl else 0, GRENADE_KIND_ID.get(glabel, 0), glabel, str(ev.get("zone_id", "")),
+                ))
+            elif kind == "bot_flashed":
+                tslot = bot_id_to_slot.get(str(ev.get("bot_id", "")), 255)
+                evs.append((et, EV_FLASH_BLIND, 0, tslot, (0, 0, 0), (0, 0, 0), float(ev.get("blind_s", 0.0)), 0, 0, "flash", str(ev.get("zone_id", ""))))
             elif kind == "smoke_deployed":
                 evs.append((et, EV_SMOKE_DEPLOY, 0 if ev.get("by_player") else 1, 255, (float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("z", 0))), (0, 0, 0), 460.0, 0, 0, "smoke", str(ev.get("zone_id", ""))))
             elif kind == "commander_down":

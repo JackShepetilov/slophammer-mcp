@@ -519,8 +519,25 @@ class ArenaRoom:
             slop_bytes = build_slopreplay_bytes(reports_snapshot, agent_callsign=f"{att_name}_vs_{def_name}")
             if self.out_dir is not None:
                 self.out_dir.mkdir(parents=True, exist_ok=True)
+                (self.out_dir / f"r{round_num}_attacker.lua").write_text(att_lua, encoding="utf-8")
+                (self.out_dir / f"r{round_num}_defender.lua").write_text(def_lua, encoding="utf-8")
                 (self.out_dir / "latest_match_gotv.html").write_text(gotv_html, encoding="utf-8")
                 (self.out_dir / "latest_match.slopreplay").write_bytes(slop_bytes)
+                compact = [{k: v for k, v in r.items() if k != "replay"} for r in reports_snapshot]
+                (self.out_dir / "match_summary.json").write_text(
+                    json.dumps(
+                        {
+                            "match_id": self.match_id,
+                            "operative_max_hp": self.operative_max_hp,
+                            "attacker": att_name,
+                            "defender": def_name,
+                            "score": {"attacker": self.sim.player_score, "defender": self.sim.ai_score, "draws": self.sim.draws},
+                            "rounds": compact,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
         finally:
             self._cond.acquire()
             self.simulating = False

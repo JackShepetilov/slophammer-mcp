@@ -792,6 +792,19 @@ class UrbanEscapeSim:
                     decoy_profile=profile,
                 )
             )
+            self.events_log.append({
+                "t": round(self.time_s, 2),
+                "type": "grenade_throw",
+                "by_player": False,
+                "thrower_id": b.id,
+                "grenade_type": gt,
+                "x": round(plan.start_pos[0], 1),
+                "y": round(plan.start_pos[1], 1),
+                "z": round(plan.start_pos[2], 1),
+                "tx": round(plan.detonate_pos[0], 1),
+                "ty": round(plan.detonate_pos[1], 1),
+                "tz": round(plan.detonate_pos[2], 1),
+            })
             return True, "ok"
 
         def can_throw_grenade(bid: Any, x: Any, y: Any, z: Any, gtype: Any = "flash") -> tuple[bool, str]:
@@ -1315,6 +1328,19 @@ class UrbanEscapeSim:
                     spawn_t=self.time_s, det_t=self.time_s + plan.flight_time_s,
                 )
             )
+            self.events_log.append({
+                "t": round(self.time_s, 2),
+                "type": "grenade_throw",
+                "by_player": True,
+                "thrower_id": "operative",
+                "grenade_type": gt,
+                "x": round(plan.start_pos[0], 1),
+                "y": round(plan.start_pos[1], 1),
+                "z": round(plan.start_pos[2], 1),
+                "tx": round(plan.detonate_pos[0], 1),
+                "ty": round(plan.detonate_pos[1], 1),
+                "tz": round(plan.detonate_pos[2], 1),
+            })
             return True, "ok"
 
         def door_interact(did: Any, action: Any) -> tuple[bool, str]:
@@ -1924,6 +1950,17 @@ class UrbanEscapeSim:
             # Detonate!
             dx, dy, dz = g.det_pos
             zn = self.geom.zone_at(dx, dy, dz)
+            self.events_log.append({
+                "t": round(self.time_s, 2),
+                "type": "grenade_detonate",
+                "by_player": g.by_player,
+                "thrower_id": g.thrower_id,
+                "grenade_type": g.gtype,
+                "x": round(dx, 1),
+                "y": round(dy, 1),
+                "z": round(dz, 1),
+                "zone_id": zn,
+            })
             if g.gtype == "smoke":
                 self.active_smokes.append(ActiveSmoke(zn, dx, dy, dz, g.by_player, self.time_s, self.time_s + GRENADES["smoke_duration_s"]))
                 self._emit_event({"type": "smoke_deployed", "zone_id": zn, "x": round(dx, 1), "y": round(dy, 1), "z": round(dz, 1), "by_player": g.by_player}, def_vm, att_vm, True, True)
@@ -2029,9 +2066,11 @@ class UrbanEscapeSim:
         return x, y, z, vx, vy, moved
 
     def _step_movement(self, dt: float) -> None:
-        # 1. Operative movement + physical strafe inertia
+        # 1. Operative movement + physical strafe inertia (UE5 parity: NO omni-sprint!)
         op = self.op
         if op.alive:
+            w_spec = WEAPONS[op.weapon_id]
+            walk_cap = MOVEMENT["player_walk_cms"] * w_spec.walk_speed_scale
             max_spd = op.max_move_speed()
             if op.plant_progress_s > 0.0 or op.extract_progress_s > 0.0 or op.cctv_hack_progress_s > 0.0:
                 op.vx, op.vy = 0.0, 0.0
@@ -2051,9 +2090,23 @@ class UrbanEscapeSim:
                     op.path.clear()
                     op.vx = op.vy = 0.0
                 else:
-                    op.x, op.y, op.z, op.vx, op.vy, _ = self._move_entity_along_path(op.x, op.y, op.z, op.path, max_spd, dt, True, is_player=True)
+                    # Forward-only sprint gate (matches UE5 ShooterCharacter: no sideways/backwards omni-sprint, no sprint while firing/ADS)
+                    tx, ty, _tz = op.path[0]
+                    mdx, mdy = tx - op.x, ty - op.y
+                    mdist = math.hypot(mdx, mdy)
+                    path_spd = max_spd
+                    if mdist > 1e-3:
+                        rad_y = math.radians(op.yaw)
+                        fwd_dot = (mdx / mdist) * math.cos(rad_y) + (mdy / mdist) * math.sin(rad_y)
+                        firing_veto = (op.refire_cd_s > 0.0) or (op.burst_pause_s > 0.0)
+                        if fwd_dot < 0.707 or op.ads_alpha > 0.20 or firing_veto:
+                            path_spd = min(path_spd, walk_cap)
+                        if fwd_dot < -0.25 and not op.is_crouching:
+                            path_spd = min(path_spd, walk_cap * 0.85)
+                    op.x, op.y, op.z, op.vx, op.vy, _ = self._move_entity_along_path(op.x, op.y, op.z, op.path, path_spd, dt, True, is_player=True)
             elif op.cmd.strafe_mode != "none":
-                # Tactical combat strafe perpendicular to facing yaw with real acceleration & counter-strafe settle!
+                # Tactical combat strafe perpendicular to facing yaw (never sprint speed laterally!)
+                strafe_spd = min(max_spd, walk_cap)
                 if op.cmd.strafe_mode == "adad":
                     op.strafe_flip_timer_s -= dt
                     if op.strafe_flip_timer_s <= 0.0:
@@ -2067,7 +2120,7 @@ class UrbanEscapeSim:
                         op.counter_strafe_penalty_s = CTRL_V1["counter_strafe_settle_s"]
                 rad = math.radians(op.yaw)
                 rx, ry = -math.sin(rad) * op.strafe_sign, math.cos(rad) * op.strafe_sign
-                target_vx, target_vy = rx * max_spd, ry * max_spd
+                target_vx, target_vy = rx * strafe_spd, ry * strafe_spd
                 dv = CTRL_V1["strafe_accel_cms2"] * dt
                 op.vx += clamp(target_vx - op.vx, -dv, dv)
                 op.vy += clamp(target_vy - op.vy, -dv, dv)
@@ -2146,7 +2199,16 @@ class UrbanEscapeSim:
                 and b.defuse_progress_s <= 0.0
             )
             if can_move:
-                spd = MOVEMENT["bot_crouch_cms"] if b.crouch else (MOVEMENT["bot_sprint_cms"] if (b.sprinting and b.concuss_remaining_s <= 0.0) else MOVEMENT["bot_walk_cms"])
+                allow_bot_sprint = b.sprinting and b.concuss_remaining_s <= 0.0 and not b.is_shooting
+                if allow_bot_sprint and b.path:
+                    btx, bty, _btz = b.path[0]
+                    bmdx, bmdy = btx - b.x, bty - b.y
+                    bmd = math.hypot(bmdx, bmdy)
+                    if bmd > 1e-3:
+                        brad = math.radians(b.yaw)
+                        if ((bmdx / bmd) * math.cos(brad) + (bmdy / bmd) * math.sin(brad)) < 0.64:
+                            allow_bot_sprint = False
+                spd = MOVEMENT["bot_crouch_cms"] if b.crouch else (MOVEMENT["bot_sprint_cms"] if allow_bot_sprint else MOVEMENT["bot_walk_cms"])
                 if b.weapon_tucked:
                     spd *= EXPOSURE["low_ready_speed_scale"]
                 if self.lock_mode == "room_lockdown":
