@@ -44,6 +44,10 @@ class OperativeState:
     y: float
     z: float
     yaw: float = 0.0
+    pitch: float = 0.0
+    recoil_pitch_deg: float = 0.0
+    recoil_yaw_deg: float = 0.0
+    last_shot_t: float = -10.0
     vx: float = 0.0
     vy: float = 0.0
     hp: float = 220.0
@@ -150,18 +154,20 @@ def step_operative_hands(
     visible_bots: list[dict[str, Any]],
     bots_by_id: dict[str, Any],
     rng: random.Random,
+    geom: Any = None,
+    closed_doors: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Advance standardized ctrl_v1 aiming, turning, firing, and reloading for one dt tick.
 
-    visible_bots: list of dicts {bot, dist_cm, rel_angle_deg, body_vis_count, head_visible}
-                  already filtered by 3D LOS and operative's 110-deg max peripheral FOV!
+    visible_bots: list of dicts {bot, dist_cm, rel_angle_deg, body_vis_count, head_visible, aim_pos}
+                  already filtered by 3D LOS, barrel clearance, and operative's 110-deg max peripheral FOV!
     Returns list of shot events emitted this tick (for damage, tracer replay, and acoustic intel).
     """
     events: list[dict[str, Any]] = []
     if not op.alive:
         return events
 
-    # Timers & decay
+    # Timers & realistic recoil / bloom recovery (bloom ONLY recovers after a 0.16s pause between shots!)
     op.refire_cd_s = max(0.0, op.refire_cd_s - dt)
     op.grenade_cd_s = max(0.0, op.grenade_cd_s - dt)
     op.blind_remaining_s = max(0.0, op.blind_remaining_s - dt)
@@ -170,7 +176,16 @@ def step_operative_hands(
     op.target_switch_cd_s = max(0.0, op.target_switch_cd_s - dt)
     op.counter_strafe_penalty_s = max(0.0, op.counter_strafe_penalty_s - dt)
     op.burst_pause_s = max(0.0, op.burst_pause_s - dt)
-    op.bloom_deg = max(0.0, op.bloom_deg - CTRL_V1["bloom_decay_dps"] * dt)
+    if (now_s - op.last_shot_t) >= 0.15:
+        op.bloom_deg = max(0.0, op.bloom_deg - CTRL_V1["bloom_decay_dps"] * dt)
+    # Realistic human pull-down recoil compensation (active pull-down during spray + fast reset on burst release)
+    pull_p = 9.5 * dt if (now_s - op.last_shot_t) >= 0.13 else 4.2 * dt
+    op.recoil_pitch_deg = max(0.0, op.recoil_pitch_deg - pull_p)
+    pull_y = 7.5 * dt
+    if abs(op.recoil_yaw_deg) <= pull_y:
+        op.recoil_yaw_deg = 0.0
+    else:
+        op.recoil_yaw_deg -= math.copysign(pull_y, op.recoil_yaw_deg)
 
     # ADS interpolation
     ads_step = dt / max(0.05, CTRL_V1["ads_enter_s"])
@@ -239,22 +254,31 @@ def step_operative_hands(
         op.current_target_id = ""
         op.burst_count = 0
 
-    # Determine desired yaw and bounded turn speed (NO spinbot!)
+    # Determine desired 3D yaw + pitch toward ACTUALLY VISIBLE aim point (never into an occluding wall!)
     turn_mult = 0.35 if op.concuss_remaining_s > 0.0 else 1.0
+    desired_pitch = 0.0
     if chosen is not None:
         tgt_bot = chosen["bot"]
-        desired_yaw = yaw_between(op.x, op.y, tgt_bot.x, tgt_bot.y)
+        ax, ay, az = chosen.get("aim_pos", (tgt_bot.x, tgt_bot.y, tgt_bot.z + (96.0 if tgt_bot.crouch else 134.0)))
+        desired_yaw = yaw_between(op.x, op.y, ax, ay)
+        d2_aim = max(15.0, math.hypot(ax - op.x, ay - op.y))
+        desired_pitch = clamp(math.degrees(math.atan2(az - op.eye_z, d2_aim)), -55.0, 55.0)
         max_turn = CTRL_V1["turn_rate_flick_dps"] * turn_mult * dt
     elif op.cmd.look_target is not None:
-        desired_yaw = yaw_between(op.x, op.y, op.cmd.look_target[0], op.cmd.look_target[1])
+        lx, ly, lz = op.cmd.look_target
+        desired_yaw = yaw_between(op.x, op.y, lx, ly)
+        d2_look = max(25.0, math.hypot(lx - op.x, ly - op.y))
+        desired_pitch = clamp(math.degrees(math.atan2(lz - op.eye_z, d2_look)), -45.0, 45.0)
         max_turn = CTRL_V1["turn_rate_scan_dps"] * turn_mult * dt
     elif op.cmd.look_yaw is not None:
         desired_yaw = op.cmd.look_yaw
+        desired_pitch = 0.0
         max_turn = CTRL_V1["turn_rate_scan_dps"] * turn_mult * dt
     elif op.path:
         nxt = op.path[0]
         if math.hypot(nxt[0] - op.x, nxt[1] - op.y) > 25.0:
             desired_yaw = yaw_between(op.x, op.y, nxt[0], nxt[1])
+            desired_pitch = clamp(math.degrees(math.atan2((nxt[2] - op.z) * 0.6, max(40.0, math.hypot(nxt[0] - op.x, nxt[1] - op.y)))), -30.0, 30.0)
         else:
             desired_yaw = op.yaw
         max_turn = CTRL_V1["turn_rate_scan_dps"] * turn_mult * dt
@@ -268,6 +292,13 @@ def step_operative_hands(
     else:
         op.yaw = (op.yaw + math.copysign(max_turn, diff)) % 360.0
 
+    pdiff = desired_pitch - op.pitch
+    max_pturn = max(90.0 * dt, max_turn * 0.75)
+    if abs(pdiff) <= max_pturn:
+        op.pitch = desired_pitch
+    else:
+        op.pitch += math.copysign(max_pturn, pdiff)
+
     # Firing logic (requires reaction threshold + alignment + ammo + not channeling objective)
     if chosen is None or op.reload_remaining_s > 0.0 or op.ammo_in_mag <= 0:
         return events
@@ -275,7 +306,8 @@ def step_operative_hands(
         return events
 
     tgt_bot = chosen["bot"]
-    rel_ang_now = abs(angle_diff_deg(op.yaw, yaw_between(op.x, op.y, tgt_bot.x, tgt_bot.y)))
+    ax, ay, az = chosen.get("aim_pos", (tgt_bot.x, tgt_bot.y, tgt_bot.z + (96.0 if tgt_bot.crouch else 134.0)))
+    rel_ang_now = abs(angle_diff_deg(op.yaw, yaw_between(op.x, op.y, ax, ay)))
     # Reaction threshold uses FROZEN angle at first FOV entry (preserves peripheral 0.45s penalty!)
     init_ang = op.target_init_angle.get(tgt_bot.id, abs(chosen["rel_angle_deg"]))
     if init_ang <= CTRL_V1["preaim_half_deg"]:
@@ -295,6 +327,7 @@ def step_operative_hands(
     # Fire one shot!
     op.ammo_in_mag -= 1
     op.refire_cd_s = w.refire_s
+    op.last_shot_t = now_s
     op.burst_count += 1
     if op.cmd.fire_mode == "tap":
         op.burst_pause_s = max(w.refire_s, 0.24)
@@ -302,7 +335,7 @@ def step_operative_hands(
         op.burst_count = 0
         op.burst_pause_s = 0.26
 
-    # Compute angular dispersion sigma (degrees)
+    # Compute angular dispersion sigma (degrees) including real spray bloom + residual recoil climb!
     spd = math.hypot(op.vx, op.vy)
     moving = spd > 55.0
     in_ads = op.ads_alpha >= 0.55
@@ -310,7 +343,7 @@ def step_operative_hands(
         sigma = CTRL_V1["sigma_ads_move_deg"] if moving else CTRL_V1["sigma_ads_still_deg"]
     else:
         sigma = CTRL_V1["sigma_hip_move_deg"] if moving else CTRL_V1["sigma_hip_still_deg"]
-    sigma = math.sqrt(sigma * sigma + (w.base_spread_deg * (0.22 if in_ads else 1.15)) ** 2)
+    sigma = math.sqrt(sigma * sigma + (w.base_spread_deg * (0.25 if in_ads else 1.15)) ** 2)
     sigma += op.bloom_deg
     if op.counter_strafe_penalty_s > 0.0:
         sigma += 0.55
@@ -319,17 +352,25 @@ def step_operative_hands(
     if op.blind_remaining_s > 0.0:
         sigma *= 3.5
 
-    op.bloom_deg = min(CTRL_V1["bloom_max_deg"], op.bloom_deg + CTRL_V1["bloom_per_shot_deg"] * (0.50 if in_ads else 1.10))
+    # Accumulate real spray bloom + visible recoil climb (weapon-class scaled, matches CTRL_V1 bloom_max_deg)
+    kick_p = {"pistol": 0.72, "smg": 0.55, "rifle": 0.88}.get(w.category, 0.75) * (0.75 if in_ads else 1.20)
+    kick_y = {"pistol": 0.20, "smg": 0.34, "rifle": 0.38}.get(w.category, 0.30) * (0.75 if in_ads else 1.15)
+    bloom_add = (CTRL_V1["bloom_per_shot_deg"] * (0.95 if in_ads else 1.85))
+    op.bloom_deg = min(CTRL_V1["bloom_max_deg"], op.bloom_deg + bloom_add)
+    max_recoil_p = 3.8 if in_ads else 5.5
+    op.recoil_pitch_deg = min(max_recoil_p, op.recoil_pitch_deg + kick_p)
+    op.recoil_yaw_deg = clamp(op.recoil_yaw_deg + rng.gauss(0.0, kick_y), -1.8, 1.8)
 
-    # Hit & headshot probability from angular target radius at dist_cm
+    # 2D Gaussian shot deviation around the ACTUAL visible aim point (ax, ay, az)
     dist = max(80.0, chosen["dist_cm"])
     vis_scale = clamp(chosen["body_vis_count"] / 3.0, 0.45, 1.0)
     torso_half_deg = math.degrees(math.atan2(32.0 * vis_scale, dist))
     head_half_deg = math.degrees(math.atan2(12.5, dist))
 
-    # 2D Gaussian radial error from crosshair
-    err_deg = math.hypot(rng.gauss(0.0, sigma), rng.gauss(0.0, sigma))
-    # Aiming for head fraction
+    err_yaw = rng.gauss(0.0, sigma) + op.recoil_yaw_deg * 0.14
+    err_pitch = rng.gauss(0.0, sigma) + op.recoil_pitch_deg * 0.14
+    err_deg = math.hypot(err_yaw, err_pitch)
+
     hs_aim_p = (CTRL_V1["hs_prob_ads_move"] if moving else CTRL_V1["hs_prob_ads_still"]) if in_ads else CTRL_V1["hs_prob_hip"]
     aiming_head = chosen.get("head_visible", True) and (rng.random() < hs_aim_p)
 
@@ -349,6 +390,35 @@ def step_operative_hands(
                 is_head = True
             elif rng.random() < 0.10:
                 is_leg = True
+
+    # Real 3D ballistic raycast check: if the deviated shot ray clips a wall/crate/door BEFORE the bot -> MISS!
+    shot_origin = (op.x, op.y, op.eye_z - 8.0)
+    shot_yaw_r = math.radians(op.yaw + err_yaw)
+    shot_pitch_r = math.radians(clamp(op.pitch + err_pitch, -70.0, 70.0))
+    ray_dx = math.cos(shot_pitch_r) * math.cos(shot_yaw_r)
+    ray_dy = math.cos(shot_pitch_r) * math.sin(shot_yaw_r)
+    ray_dz = math.sin(shot_pitch_r)
+    ray_end = (
+        shot_origin[0] + ray_dx * (dist + 40.0),
+        shot_origin[1] + ray_dy * (dist + 40.0),
+        shot_origin[2] + ray_dz * (dist + 40.0),
+    )
+    tracer_to = (ax, ay, tgt_bot.z + (152.0 if is_head else 118.0)) if hit else ray_end
+    if geom is not None:
+        wall_hit = geom.raycast(
+            shot_origin[0], shot_origin[1], shot_origin[2],
+            ray_end[0], ray_end[1], ray_end[2],
+            closed_doors=closed_doors,
+        )
+        if wall_hit.hit and wall_hit.dist < max(20.0, dist - 22.0):
+            hit = False
+            is_head = False
+            is_leg = False
+            tracer_to = (
+                shot_origin[0] + ray_dx * wall_hit.dist,
+                shot_origin[1] + ray_dy * wall_hit.dist,
+                shot_origin[2] + ray_dz * wall_hit.dist,
+            )
 
     hp_dmg = 0.0
     killed = False
@@ -379,7 +449,7 @@ def step_operative_hands(
         "is_head": is_head,
         "hp_dmg": round(hp_dmg, 2),
         "killed": killed,
-        "from": (op.x, op.y, op.eye_z),
-        "to": (tgt_bot.x, tgt_bot.y, tgt_bot.z + (152.0 if is_head else 115.0)),
+        "from": shot_origin,
+        "to": tracer_to,
     })
     return events

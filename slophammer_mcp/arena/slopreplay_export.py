@@ -261,20 +261,21 @@ def build_slopreplay_bytes(
 
         for fr in padded_frames:
             t = float(fr["t"])
-            # Slot 0: Operative (capsule center Z ~ feet + 90 cm in UE5 Character)
+            # Slot 0: Operative (UE5 capsule center Z: floor + 60 cm crouched vs floor + 90 cm standing)
             op = fr["op"]
-            ox, oy, oz = float(op["x"]), float(op["y"]), float(op["z"]) + 90.0
+            op_alive = bool(op.get("alive", True)) and float(op.get("hp", 0)) > 0.0
+            op_crouch = op_alive and bool(op.get("crouch"))
+            ox, oy, oz = float(op["x"]), float(op["y"]), float(op["z"]) + (60.0 if op_crouch else 90.0)
             vx = vy = vz = 0.0
             if 0 in prev_pos:
                 pt, px, py, pz = prev_pos[0]
                 dt = max(0.01, t - pt)
                 vx, vy, vz = (ox - px) / dt, (oy - py) / dt, (oz - pz) / dt
             prev_pos[0] = (t, ox, oy, oz)
-            op_alive = bool(op.get("alive", True)) and float(op.get("hp", 0)) > 0.0
             fl = FLAG_IS_PLAYER | (FLAG_ALIVE if op_alive else FLAG_DEAD)
-            if op_alive and op.get("crouch"):
+            if op_crouch:
                 fl |= FLAG_CROUCHED
-            if op_alive and not op.get("crouch") and not op.get("ads") and not op.get("shoot") and _is_forward_sprint(vx, vy, float(op.get("yaw", 0.0)), 490.0):
+            if op_alive and not op_crouch and not op.get("ads") and not op.get("shoot") and _is_forward_sprint(vx, vy, float(op.get("yaw", 0.0)), 490.0):
                 fl |= FLAG_SPRINTING
             if op_alive and op.get("ads"):
                 fl |= FLAG_AIMING_ADS
@@ -285,7 +286,7 @@ def build_slopreplay_bytes(
             actor_frames_bytes += _pack_actor_frame(
                 t, 0, get_w_idx(op.get("w", "x13")),
                 float(op.get("hp", 0)) if op_alive else 0.0, float(op.get("arm", 0)),
-                ox, oy, oz, float(op.get("yaw", 0.0)), 0.0,
+                ox, oy, oz, float(op.get("yaw", 0.0)), float(op.get("pitch", 0.0)),
                 vx if op_alive else 0.0, vy if op_alive else 0.0, vz if op_alive else 0.0, fl,
             )
             num_actor_frames += 1
@@ -293,20 +294,21 @@ def build_slopreplay_bytes(
             # Slots 1..6: Defenders
             for bi, b in enumerate(fr.get("bots", [])):
                 sl = bi + 1
-                bx, by, bz = float(b["x"]), float(b["y"]), float(b["z"]) + 90.0
+                b_alive = bool(b.get("alive", True)) and float(b.get("hp", 0)) > 0.0
+                b_crouch = b_alive and bool(b.get("crouch"))
+                bx, by, bz = float(b["x"]), float(b["y"]), float(b["z"]) + (60.0 if b_crouch else 90.0)
                 bvx = bvy = bvz = 0.0
                 if sl in prev_pos:
                     pt, px, py, pz = prev_pos[sl]
                     dt = max(0.01, t - pt)
                     bvx, bvy, bvz = (bx - px) / dt, (by - py) / dt, (bz - pz) / dt
                 prev_pos[sl] = (t, bx, by, bz)
-                b_alive = bool(b.get("alive", True)) and float(b.get("hp", 0)) > 0.0
                 bfl = FLAG_ALIVE if b_alive else FLAG_DEAD
                 if b.get("king"):
                     bfl |= FLAG_IS_KING
-                if b_alive and b.get("crouch"):
+                if b_crouch:
                     bfl |= FLAG_CROUCHED
-                if b_alive and not b.get("crouch") and not b.get("shoot") and _is_forward_sprint(bvx, bvy, float(b.get("yaw", 0.0)), 490.0):
+                if b_alive and not b_crouch and not b.get("shoot") and _is_forward_sprint(bvx, bvy, float(b.get("yaw", 0.0)), 490.0):
                     bfl |= FLAG_SPRINTING
                 if b_alive and b.get("shoot"):
                     bfl |= FLAG_FIRING
@@ -315,7 +317,7 @@ def build_slopreplay_bytes(
                 actor_frames_bytes += _pack_actor_frame(
                     t, sl, get_w_idx(b.get("w", "x13")),
                     float(b.get("hp", 0)) if b_alive else 0.0, float(b.get("arm", 0)),
-                    bx, by, bz, float(b.get("yaw", 0.0)), 0.0,
+                    bx, by, bz, float(b.get("yaw", 0.0)), float(b.get("pitch", 0.0)),
                     bvx if b_alive else 0.0, bvy if b_alive else 0.0, bvz if b_alive else 0.0, bfl,
                 )
                 num_actor_frames += 1
@@ -331,10 +333,21 @@ def build_slopreplay_bytes(
         buf += struct.pack("<i", num_proj_frames)
         buf += proj_frames_bytes
 
-        # Discrete Events (Shots from tracers + Kills + Smokes + Commander logs)
+        # Discrete Events (Doors + Shots from tracers + Kills + Grenades + Smokes + Commander logs)
         evs: list[tuple[float, int, int, int, tuple[float, float, float], tuple[float, float, float], float, int, int, str, str]] = []
+        # Emit EV_DOOR_STATE transitions so UE5 renders closed, locked (red), wedged, and breached doors accurately!
+        prev_doors: dict[str, str] = {}
         for fr in frames:
             t = float(fr["t"])
+            cur_doors: dict[str, str] = fr.get("doors") or {}
+            all_dids = set(prev_doors.keys()) | set(cur_doors.keys())
+            for did in sorted(all_dids):
+                new_st = cur_doors.get(did, "open")
+                old_st = prev_doors.get(did, "open")
+                if new_st != old_st:
+                    ue_st = "closed" if new_st == "breach_armed" else new_st
+                    evs.append((t, EV_DOOR_STATE, 255, 255, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0, 0, 0, str(did), str(ue_st)))
+            prev_doors = dict(cur_doors)
             for tr in fr.get("tracers", []):
                 by_op = tr.get("by") == "op"
                 sub = 0 if by_op else 1

@@ -2329,15 +2329,14 @@ class UrbanEscapeSim:
             # Check if Operative sees Bot (within 110 deg peripheral FOV AND not flash-blinded!)
             ang_op_to_bot = angle_diff_deg(op.yaw, yaw_between(op.x, op.y, b.x, b.y))
             if op.blind_remaining_s <= 0.25 and abs(ang_op_to_bot) <= CTRL_V1["fov_periph_half_deg"]:
-                vc_b, _tot_b, _bf_b, _pr_b = self.geom.visible_body_fraction(
+                vc_b, _tot_b, head_vis, aim_pos = self.geom.visible_body_aim_point(
                     op.x, op.y, op.eye_z, b.x, b.y, b.z, b.yaw,
                     t_crouch=b.crouch, t_is_player=False, closed_doors=closed, smokes=smokes,
                 )
                 if vc_b > 0:
-                    head_vis = self.geom.has_los(op.x, op.y, op.eye_z, b.x, b.y, b.z + (96.0 if b.crouch else 162.0), closed_doors=closed, smokes=smokes)
                     op_visible_bots.append({
                         "bot": b, "dist_cm": d3, "rel_angle_deg": ang_op_to_bot,
-                        "body_vis_count": vc_b, "head_visible": head_vis,
+                        "body_vis_count": vc_b, "head_visible": head_vis, "aim_pos": aim_pos,
                     })
                     self.att_contacts[b.id] = {
                         "id": b.id, "is_king": b.is_king, "zone": self.geom.zone_at(b.x, b.y, b.z),
@@ -2531,7 +2530,10 @@ class UrbanEscapeSim:
 
         # 4. Standardized Operative Hands (ctrl_v1) firing & kills!
         if op.alive:
-            shot_evs = step_operative_hands(op, dt, self.time_s, op_visible_bots, self.bots_by_id, self.rng)
+            shot_evs = step_operative_hands(
+                op, dt, self.time_s, op_visible_bots, self.bots_by_id, self.rng,
+                geom=self.geom, closed_doors=closed,
+            )
             for se in shot_evs:
                 if se["kind"] == "reload":
                     self._emit_sound(True, "movement_heard", "reload", op.x, op.y, op.z, 1350.0)
@@ -2719,7 +2721,9 @@ class UrbanEscapeSim:
             "rate": round(self.exp_budget.current_rate_dps, 1),
             "op": {
                 "x": round(self.op.x, 1), "y": round(self.op.y, 1), "z": round(self.op.z, 1),
-                "yaw": round(self.op.yaw, 1), "hp": round(self.op.hp, 1), "max_hp": self.op.max_hp,
+                "yaw": round((self.op.yaw + self.op.recoil_yaw_deg) % 360.0, 2),
+                "pitch": round(clamp(self.op.pitch + self.op.recoil_pitch_deg, -75.0, 75.0), 2),
+                "hp": round(self.op.hp, 1), "max_hp": self.op.max_hp,
                 "arm": round(self.op.armor, 0), "alive": self.op.alive, "crouch": self.op.is_crouching,
                 "ads": self.op.ads_alpha > 0.5, "w": self.op.weapon_id,
                 "ammo": self.op.ammo_in_mag, "res": self.op.reserve_ammo,
@@ -2731,6 +2735,9 @@ class UrbanEscapeSim:
                 {
                     "id": b.id, "slot": b.slot, "role": b.role, "king": b.is_king, "alive": b.alive,
                     "x": round(b.x, 1), "y": round(b.y, 1), "z": round(b.z, 1), "yaw": round(b.yaw, 1),
+                    "pitch": round(
+                        clamp(math.degrees(math.atan2(self.op.eye_z - b.eye_z, max(30.0, math.hypot(self.op.x - b.x, self.op.y - b.y)))), -50.0, 50.0), 1
+                    ) if b.sees_enemy else 0.0,
                     "hp": round(b.hp, 0), "max_hp": b.max_hp, "arm": round(b.armor, 0),
                     "w": b.weapon_id, "crouch": b.crouch, "see": b.sees_enemy, "shoot": b.is_shooting,
                     "blind": round(b.blind_remaining_s, 2), "act": b.active_action,

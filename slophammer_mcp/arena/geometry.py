@@ -555,6 +555,45 @@ class MapGeometry:
             prof = "upper"
         return vc, tot, bf, prof
 
+    def visible_body_aim_point(
+        self,
+        ex: float, ey: float, ez: float,
+        tx: float, ty: float, t_floor_z: float, t_yaw_deg: float,
+        t_crouch: bool = False, t_is_player: bool = False,
+        closed_doors: set[str] | None = None,
+        smokes: list[tuple[float, float, float, float, float]] | None = None,
+        muzzle_drop_cm: float = 8.0,
+    ) -> tuple[int, int, bool, tuple[float, float, float]]:
+        """Return (vis_count, total_count, head_visible, (aim_x, aim_y, aim_z)) using real barrel clearance.
+
+        Ensures the operative aims directly at the actually visible part of a peeking enemy
+        (e.g. exposed shoulder or head over cover), never into an occluding wall center!
+        """
+        pts = self.body_samples(tx, ty, t_floor_z, t_yaw_deg, crouch=t_crouch, is_player=t_is_player)
+        mz = ez - muzzle_drop_cm
+        vis_pts: list[tuple[int, tuple[float, float, float]]] = []
+        for idx, pt in enumerate(pts):
+            if self.has_los(ex, ey, ez, pt[0], pt[1], pt[2], closed_doors=closed_doors, smokes=smokes):
+                # Also require barrel clearance so crouched chest-high walls genuinely block shots
+                if self.has_los(ex, ey, mz, pt[0], pt[1], pt[2], closed_doors=closed_doors, smokes=smokes):
+                    vis_pts.append((idx, pt))
+        vc = len(vis_pts)
+        if vc == 0:
+            return 0, len(pts), False, (tx, ty, t_floor_z + (90.0 if t_crouch else 130.0))
+        vis_ids = {i for i, _ in vis_pts}
+        head_vis = 1 in vis_ids
+        # Prefer upper chest midpoint when full/upper torso is visible; otherwise aim squarely at visible point(s)
+        if 0 in vis_ids and 1 in vis_ids:
+            p0 = pts[0]
+            p1 = pts[1]
+            aim = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5, p0[2] * 0.42 + p1[2] * 0.58)
+        else:
+            ax = sum(p[0] for _, p in vis_pts) / vc
+            ay = sum(p[1] for _, p in vis_pts) / vc
+            az = sum(p[2] for _, p in vis_pts) / vc
+            aim = (ax, ay, az)
+        return vc, len(pts), head_vis, aim
+
     def count_walls_crossed(
         self,
         x1: float, y1: float, z1: float,
