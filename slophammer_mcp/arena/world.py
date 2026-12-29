@@ -1417,15 +1417,17 @@ class UrbanEscapeSim:
                 return True, "ok"
             return False, "invalid_state"
 
-        def plant_terminal(tid: Any) -> bool:
+        def plant_terminal(tid: Any) -> tuple[bool, str]:
             t = self.terminals.get(str(tid))
-            if not t or t.status != "idle":
-                return False
+            if not t:
+                return False, "invalid_terminal"
+            if t.status != "idle":
+                return False, f"status_{t.status}"
             self.op.cmd.want_plant_terminal = t.id
-            if math.hypot(self.op.x - t.x, self.op.y - t.y) > OBJECTIVES["terminal_interact_cm"]:
+            if not self._has_terminal_access(self.op.x, self.op.y, self.op.z, self.op.eye_z, t, OBJECTIVES["terminal_interact_cm"], self._closed_doors()):
                 move_to(t.x, t.y, t.z, self.op.cmd.stance)
                 self.op.cmd.want_plant_terminal = t.id
-            return True
+            return True, "ok"
 
         def extract() -> bool:
             if not self.extraction_active or not self.active_extraction_id:
@@ -2053,6 +2055,12 @@ class UrbanEscapeSim:
                                 tb_thrower.dmg_dealt += hd
                                 tb_thrower.frag_dmg_dealt += hd
                                 tb_thrower.hits_landed += 1
+                                d_gr = math.hypot(self.op.x - dx, self.op.y - dy)
+                                self._emit_event({
+                                    "type": "bot_hit_player", "bot_id": tb_thrower.id, "role": tb_thrower.role,
+                                    "weapon": "frag", "zone_id": self.geom.zone_at(self.op.x, self.op.y, self.op.z),
+                                    "distance_cm": round(d_gr, 1), "source": "grenade",
+                                }, def_vm, att_vm, True, False)
                         self.op.stun_remaining_s = max(self.op.stun_remaining_s, stun)
                         self._emit_event({
                             "type": "took_damage", "dmg": round(hd, 1), "hp": round(self.op.hp, 1),
