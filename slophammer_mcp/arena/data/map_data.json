@@ -3562,5 +3562,75 @@
       "sees_zones": [],
       "gated_zones": []
     }
-  ]
+  ],
+  "grenade_physics": {
+    "gravity_cm_s2": -980.0,
+    "collision_radius_cm": 8.0,
+    "throw_speed_cm_s": 1500.0,
+    "power_min": 0.25,
+    "power_max": 1.0,
+    "power_presets": {
+      "weak": 0.3,
+      "medium": 0.65,
+      "strong": 1.0
+    },
+    "bounciness": 0.35,
+    "friction": 0.4,
+    "smoke_friction": 0.45,
+    "bounce_stop_speed_cm_s": 40.0,
+    "smoke_stop_speed_cm_s": 140.0,
+    "throw_origin_forward_cm": 50.0,
+    "throw_origin_z_offset_cm": 75.0,
+    "release_delay_s": 0.45,
+    "bot_personal_cooldown_s": 4.0,
+    "frag": {
+      "gravity_scale": 1.0,
+      "fuse_s": 1.6,
+      "base_damage": 100.0,
+      "min_damage": 15.0,
+      "inner_radius_cm": 250.0,
+      "outer_radius_cm": 650.0,
+      "damage_falloff": 1.0,
+      "armor_bypass_fraction": 0.4,
+      "armored_hp_cap": 50.0,
+      "knockdown_stun_radius_cm": 450.0,
+      "stun_min_s": 1.5,
+      "stun_max_s": 3.0
+    },
+    "flash": {
+      "gravity_scale": 1.0,
+      "fuse_s": 1.3,
+      "post_first_bounce_fuse_cap_s": 0.7,
+      "full_effect_radius_cm": 250.0,
+      "max_radius_cm": 1500.0,
+      "facing_full_angle_deg": 70.0,
+      "falloff_blind_half_angle_deg": 100.0,
+      "min_exposure": 0.15,
+      "player_look_angle_deg": 50.0,
+      "player_burn_min_s": 0.25,
+      "player_burn_max_s": 4.0,
+      "player_loud_radius_cm": 900.0,
+      "player_concuss_min_s": 0.25,
+      "player_concuss_max_s": 1.5,
+      "ai_blind_min_s": 0.35,
+      "ai_blind_max_s": 3.0
+    },
+    "smoke": {
+      "gravity_scale": 0.85,
+      "deploy_time_s": 1.0,
+      "floor_bounce_deploy_s": 0.2,
+      "cloud_radius_cm": 460.0,
+      "cloud_height_scale": 1.15,
+      "grow_time_s": 0.85,
+      "duration_s": 18.0,
+      "fade_time_s": 2.2
+    },
+    "decoy": {
+      "gravity_scale": 1.0,
+      "fuse_s": 1.15,
+      "active_s": 11.0,
+      "fake_shot_noise_range_cm": 3800.0,
+      "fake_move_noise_range_cm": 1600.0
+    }
+  }
 }

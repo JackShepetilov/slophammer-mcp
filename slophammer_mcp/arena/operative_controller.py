@@ -70,6 +70,11 @@ class OperativeState:
     strafe_sign: float = 1.0
     strafe_flip_timer_s: float = 0.0
     counter_strafe_penalty_s: float = 0.0
+    is_sprinting_now: bool = False
+    sprint_out_s: float = 0.0
+    throw_windup_s: float = 0.0
+    throw_recover_s: float = 0.0
+    pending_throw: dict[str, Any] | None = None
 
     # Status effects & promotion buffs
     blind_remaining_s: float = 0.0
@@ -130,9 +135,17 @@ class OperativeState:
 
     def max_move_speed(self) -> float:
         w = WEAPONS[self.weapon_id]
+        throwing = (self.throw_windup_s > 0.0) or (self.throw_recover_s > 0.0)
         if self.cmd.stance == "crouch":
             base = MOVEMENT["player_crouch_cms"] * w.walk_speed_scale
-        elif self.cmd.stance == "sprint" and not self.cmd.ads and self.concuss_remaining_s <= 0.0:
+        elif (
+            self.cmd.stance == "sprint"
+            and not self.cmd.ads
+            and self.reload_remaining_s <= 0.0
+            and not throwing
+            and self.sprint_out_s <= 0.0
+            and self.concuss_remaining_s <= 0.0
+        ):
             base = MOVEMENT["player_sprint_cms"] * w.walk_speed_scale
         else:
             base = MOVEMENT["player_walk_cms"] * w.walk_speed_scale
@@ -176,6 +189,9 @@ def step_operative_hands(
     op.target_switch_cd_s = max(0.0, op.target_switch_cd_s - dt)
     op.counter_strafe_penalty_s = max(0.0, op.counter_strafe_penalty_s - dt)
     op.burst_pause_s = max(0.0, op.burst_pause_s - dt)
+    op.sprint_out_s = max(0.0, op.sprint_out_s - dt)
+    op.throw_recover_s = max(0.0, op.throw_recover_s - dt)
+    throwing_now = (op.throw_windup_s > 0.0) or (op.throw_recover_s > 0.0)
     if (now_s - op.last_shot_t) >= 0.15:
         op.bloom_deg = max(0.0, op.bloom_deg - CTRL_V1["bloom_decay_dps"] * dt)
     # Realistic human pull-down recoil compensation (active pull-down during spray + fast reset on burst release)
@@ -187,14 +203,7 @@ def step_operative_hands(
     else:
         op.recoil_yaw_deg -= math.copysign(pull_y, op.recoil_yaw_deg)
 
-    # ADS interpolation
-    ads_step = dt / max(0.05, CTRL_V1["ads_enter_s"])
-    if op.cmd.ads and op.cmd.stance != "sprint" and op.reload_remaining_s <= 0.0:
-        op.ads_alpha = min(1.0, op.ads_alpha + ads_step)
-    else:
-        op.ads_alpha = max(0.0, op.ads_alpha - ads_step * 1.4)
-
-    # Reload handling
+    # Reload handling (strictly blocked while throwing a grenade!)
     w = WEAPONS[op.weapon_id]
     if op.reload_remaining_s > 0.0:
         op.reload_remaining_s -= dt
@@ -204,7 +213,7 @@ def step_operative_hands(
             op.ammo_in_mag += take
             op.reserve_ammo -= take
             op.reload_remaining_s = 0.0
-    elif op.ammo_in_mag <= 0 and op.reserve_ammo > 0:
+    elif not throwing_now and op.ammo_in_mag <= 0 and op.reserve_ammo > 0:
         reload_mult = 0.75 if op.assault_active else 1.0
         op.reload_remaining_s = w.reload_s * reload_mult
         events.append({"kind": "reload", "x": op.x, "y": op.y, "z": op.z})
@@ -254,10 +263,18 @@ def step_operative_hands(
         op.current_target_id = ""
         op.burst_count = 0
 
-    # Determine desired 3D yaw + pitch toward ACTUALLY VISIBLE aim point (never into an occluding wall!)
+    # Determine desired 3D yaw + pitch toward ACTUALLY VISIBLE aim point or Lua look target
     turn_mult = 0.35 if op.concuss_remaining_s > 0.0 else 1.0
     desired_pitch = 0.0
-    if chosen is not None:
+    if op.pending_throw is not None and op.throw_windup_s > 0.0:
+        tx = float(op.pending_throw["tx"])
+        ty = float(op.pending_throw["ty"])
+        tz = float(op.pending_throw["tz"])
+        desired_yaw = yaw_between(op.x, op.y, tx, ty)
+        d2_th = max(25.0, math.hypot(tx - op.x, ty - op.y))
+        desired_pitch = clamp(math.degrees(math.atan2((tz + 90.0) - op.eye_z, d2_th)), -35.0, 35.0)
+        max_turn = CTRL_V1["turn_rate_flick_dps"] * turn_mult * dt
+    elif chosen is not None:
         tgt_bot = chosen["bot"]
         ax, ay, az = chosen.get("aim_pos", (tgt_bot.x, tgt_bot.y, tgt_bot.z + (96.0 if tgt_bot.crouch else 134.0)))
         desired_yaw = yaw_between(op.x, op.y, ax, ay)
@@ -299,8 +316,15 @@ def step_operative_hands(
     else:
         op.pitch += math.copysign(max_pturn, pdiff)
 
-    # Firing logic (requires reaction threshold + alignment + ammo + not channeling objective)
-    if chosen is None or op.reload_remaining_s > 0.0 or op.ammo_in_mag <= 0:
+    # ADS interpolation (blocked during sprint, reload, or grenade throw)
+    ads_step = dt / max(0.05, CTRL_V1["ads_enter_s"])
+    if op.cmd.ads and op.cmd.stance != "sprint" and op.reload_remaining_s <= 0.0 and not throwing_now:
+        op.ads_alpha = min(1.0, op.ads_alpha + ads_step)
+    else:
+        op.ads_alpha = max(0.0, op.ads_alpha - ads_step * 1.6)
+
+    # Firing logic (requires reaction threshold + alignment + ammo + not throwing/reloading/channeling objective)
+    if chosen is None or throwing_now or op.reload_remaining_s > 0.0 or op.ammo_in_mag <= 0:
         return events
     if op.plant_progress_s > 0.0 or op.extract_progress_s > 0.0 or op.cctv_hack_progress_s > 0.0:
         return events
@@ -319,6 +343,14 @@ def step_operative_hands(
 
     seen_s = op.target_seen_s.get(tgt_bot.id, 0.0)
     if seen_s < req_react or op.target_switch_cd_s > 0.0 or rel_ang_now > 8.5:
+        return events
+
+    # UE5 parity (ShooterWeapon.cpp SprintToFire): NEVER shoot while sprinting!
+    # Cancel sprint on fire intent and enforce 0.18s sprint-to-fire raise time.
+    if op.is_sprinting_now:
+        op.is_sprinting_now = False
+        op.sprint_out_s = max(op.sprint_out_s, 0.18)
+    if op.sprint_out_s > 0.0:
         return events
 
     if op.refire_cd_s > 0.0 or op.burst_pause_s > 0.0:

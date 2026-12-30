@@ -254,17 +254,21 @@ def _solve_ballistic_vel(
     return (vh * dx / horiz, vh * dy / horiz, vz)
 
 
-def simulate_grenade_arc(
+def simulate_grenade_arc_full(
     geom: MapGeometry,
     start: tuple[float, float, float],
     vel: tuple[float, float, float],
     gtype: str,
     closed_doors: set[str] | None,
-) -> tuple[tuple[float, float, float], tuple[float, float, float], float, bool, tuple[tuple[float, float, float, float, float], ...]]:
-    """Simulate 3D parabolic flight with 8 cm sphere pad & bounces.
-
-    Returns (first_hit_pos, detonate_pos, detonate_time_s, blocked_near_hand, path_samples).
-    """
+) -> tuple[
+    tuple[float, float, float],
+    tuple[float, float, float],
+    float,
+    bool,
+    tuple[tuple[float, float, float, float, float], ...],
+    list[dict[str, Any]],
+]:
+    """Simulate 3D parabolic flight with 8 cm sphere pad & bounces, including bounce metadata."""
     g = GRENADES["gravity_cms2"] * (GRENADES["smoke_gravity_scale"] if gtype == "smoke" else 1.0)
     if gtype == "frag":
         fuse = GRENADES["frag_fuse_s"]
@@ -280,6 +284,7 @@ def simulate_grenade_arc(
     dt = 0.04
     t = 0.0
     bounces = 0
+    bounce_list: list[dict[str, Any]] = []
     first_hit: tuple[float, float, float] | None = None
     blocked_near_hand = False
     dist_traveled = 0.0
@@ -299,12 +304,19 @@ def simulate_grenade_arc(
                 first_hit = (hit.x, hit.y, hit.z)
                 if dist_traveled < 160.0:
                     blocked_near_hand = True
+            if len(bounce_list) < 6:
+                bounce_list.append({
+                    "x": round(hit.x, 1), "y": round(hit.y, 1), "z": round(hit.z, 1),
+                    "nx": round(hit.nx, 3), "ny": round(hit.ny, 3), "nz": round(hit.nz, 3),
+                    "t": round(t + step, 3),
+                    "surface": "door" if hit.door_id else "world_static",
+                    "door_id": hit.door_id or "",
+                })
             # Step back slightly along normal
             x = hit.x + hit.nx * 9.0
             y = hit.y + hit.ny * 9.0
             z = hit.z + hit.nz * 9.0
             vn = vx * hit.nx + vy * hit.ny + vz * hit.nz
-            # Reflect with bounciness + tangential friction
             b = GRENADES["bounciness"]
             fric = 0.45 if gtype == "smoke" else 0.40
             vtx = vx - vn * hit.nx
@@ -317,7 +329,6 @@ def simulate_grenade_arc(
             if gtype == "flash" and bounces == 1:
                 fuse = min(fuse, t + GRENADES["flash_post_bounce_cap_s"])
             elif gtype == "smoke" and hit.nz > 0.65:
-                # Floor bounce deploys smoke quickly
                 fuse = min(fuse, t + 0.20)
             stop_spd = 140.0 if gtype == "smoke" else 40.0
             cur_spd = math.sqrt(vx * vx + vy * vy + vz * vz)
@@ -336,7 +347,58 @@ def simulate_grenade_arc(
 
     if first_hit is None:
         first_hit = (x, y, z)
-    return first_hit, (x, y, z), fuse, blocked_near_hand, tuple(samples)
+    return first_hit, (x, y, z), fuse, blocked_near_hand, tuple(samples), bounce_list
+
+
+def simulate_grenade_arc(
+    geom: MapGeometry,
+    start: tuple[float, float, float],
+    vel: tuple[float, float, float],
+    gtype: str,
+    closed_doors: set[str] | None,
+) -> tuple[tuple[float, float, float], tuple[float, float, float], float, bool, tuple[tuple[float, float, float, float, float], ...]]:
+    """Simulate 3D parabolic flight with 8 cm sphere pad & bounces."""
+    fh, det, fuse, blocked, samples, _ = simulate_grenade_arc_full(geom, start, vel, gtype, closed_doors)
+    return fh, det, fuse, blocked, samples
+
+
+def commander_throw_origin(
+    geom: MapGeometry,
+    thrower_pos: tuple[float, float, float],
+    yaw_deg: float,
+    closed_doors: set[str] | None = None,
+) -> tuple[float, float, float]:
+    px, py, pz = thrower_pos
+    rad = math.radians(yaw_deg)
+    fx, fy = math.cos(rad), math.sin(rad)
+    chest = (px, py, pz + 145.0)
+    desired = (px + fx * 48.0, py + fy * 48.0, pz + 145.0)
+    h = geom.raycast(chest[0], chest[1], chest[2], desired[0], desired[1], desired[2], closed_doors=closed_doors, pad=8.0)
+    if h.hit:
+        safe_d = max(0.0, h.dist - 4.0)
+        return (px + fx * safe_d, py + fy * safe_d, pz + 145.0)
+    return desired
+
+
+def plan_grenade_dir(
+    geom: MapGeometry,
+    thrower_pos: tuple[float, float, float],
+    yaw_deg: float,
+    pitch_deg: float,
+    power: float,
+    gtype: str,
+    closed_doors: set[str] | None = None,
+) -> GrenadePlan:
+    """Direct CS-style directional throw (zero safety/range/trajectory bans)."""
+    clamped_pitch = clamp(float(pitch_deg), -85.0, 85.0)
+    clamped_power = clamp(float(power) if float(power) > 0.0 else 1.0, 0.25, 1.0)
+    orig = commander_throw_origin(geom, thrower_pos, float(yaw_deg), closed_doors)
+    yr = math.radians(float(yaw_deg))
+    pr = math.radians(clamped_pitch)
+    spd = GRENADES["throw_speed_cms"] * clamped_power
+    vel = (spd * math.cos(pr) * math.cos(yr), spd * math.cos(pr) * math.sin(yr), spd * math.sin(pr))
+    fh, det, ftime, _near, path_pts = simulate_grenade_arc(geom, orig, vel, gtype, closed_doors)
+    return GrenadePlan(True, "ok", orig, vel, fh, det, ftime, path_pts)
 
 
 def plan_grenade_throw(
@@ -346,68 +408,200 @@ def plan_grenade_throw(
     gtype: str,
     closed_doors: set[str] | None = None,
     ally_positions: list[tuple[float, float, float]] | None = None,
+    *,
+    allow_ff: bool = True,
+    force: bool = False,
+    power: float = 0.0,
+    arc: str = "auto",
+    min_range_cm: float = 0.0,
 ) -> GrenadePlan:
-    """Multi-origin 3-pass grenade throw planner matching UE5 AGENT_BRIEF §4.4."""
+    """Multi-origin grenade throw planner with Commander freedom (no forced ally/self bans unless allow_ff=False)."""
     tx, ty, tz = target_pos
     px, py, pz = thrower_pos
     d3 = math.sqrt((tx - px) ** 2 + (ty - py) ** 2 + (tz - pz) ** 2)
-    if d3 < 120.0 or d3 > 3200.0:
+    if not force and (d3 < min_range_cm or d3 > 3400.0):
         return GrenadePlan(False, "range_invalid")
 
     yaw = yaw_between(px, py, tx, ty)
     rad = math.radians(yaw)
     rx, ry = -math.sin(rad), math.cos(rad)
-    fx, fy = math.cos(rad), math.sin(rad)
+    base_orig = commander_throw_origin(geom, thrower_pos, yaw, closed_doors)
 
     origins = [
-        (px + fx * 28.0, py + fy * 28.0, pz + 142.0),
-        (px + fx * 28.0, py + fy * 28.0, pz + 170.0),
+        base_orig,
+        (base_orig[0], base_orig[1], base_orig[2] + 24.0),
         (px + rx * 42.0, py + ry * 42.0, pz + 154.0),
         (px - rx * 42.0, py - ry * 42.0, pz + 154.0),
     ]
     g_abs = abs(GRENADES["gravity_cms2"] * (GRENADES["smoke_gravity_scale"] if gtype == "smoke" else 1.0))
-    passes: list[tuple[float, bool]] = [
-        (GRENADES["throw_speed_cms"], False),
-        (GRENADES["throw_speed_soft_cms"], False),
-        (GRENADES["throw_speed_cms"], True),
-    ]
+    arc_norm = str(arc or "auto").lower()
+    passes: list[tuple[float, bool]] = []
+    if power > 0.0:
+        spd = GRENADES["throw_speed_cms"] * clamp(power, 0.25, 1.0)
+        if arc_norm in ("auto", "low"):
+            passes.append((spd, False))
+        if arc_norm in ("auto", "high"):
+            passes.append((spd, True))
+    else:
+        if arc_norm in ("auto", "low"):
+            passes.extend([
+                (GRENADES["throw_speed_cms"], False),
+                (GRENADES["throw_speed_soft_cms"], False),
+                (GRENADES["throw_speed_cms"] * 0.65, False),
+                (GRENADES["throw_speed_cms"] * 0.35, False),
+            ])
+        if arc_norm in ("auto", "high"):
+            passes.append((GRENADES["throw_speed_cms"], True))
 
     best_blocked = "trajectory_blocked"
+    best_fallback: tuple[float, GrenadePlan] | None = None
+
     for spd, high in passes:
         for orig in origins:
             vel = _solve_ballistic_vel(orig[0], orig[1], orig[2], tx, ty, tz + 30.0, spd, g_abs, high_arc=high)
             if vel is None:
                 continue
             fh, det, ftime, near_blocked, path_pts = simulate_grenade_arc(geom, orig, vel, gtype, closed_doors)
-            if near_blocked:
-                best_blocked = "trajectory_blocked"
-                continue
-            # Check self-blast / ally-blast safety for frag
-            if gtype == "frag":
+            err = math.sqrt((det[0] - tx) ** 2 + (det[1] - ty) ** 2 + (det[2] - tz) ** 2)
+            if force and (best_fallback is None or err < best_fallback[0]):
+                best_fallback = (err, GrenadePlan(True, "ok", orig, vel, fh, det, ftime, path_pts))
+            if not allow_ff and gtype == "frag":
+                if near_blocked:
+                    best_blocked = "trajectory_blocked"
+                    continue
                 d_self = math.sqrt((det[0] - px) ** 2 + (det[1] - py) ** 2 + (det[2] - (pz + 90.0)) ** 2)
-                self_safe_r = 560.0 if gtype == "frag" else 420.0
-                if d_self < self_safe_r and geom.has_los(det[0], det[1], det[2] + 15.0, px, py, pz + 120.0, closed_doors=closed_doors):
-                    # Only report self_too_close when the intended target is genuinely close (<=650cm);
-                    # a long-range throw (>650cm) bouncing off a wall back to the thrower is trajectory_blocked!
+                if d_self < 560.0 and geom.has_los(det[0], det[1], det[2] + 15.0, px, py, pz + 120.0, closed_doors=closed_doors):
                     best_blocked = "self_too_close" if d3 <= 650.0 else "trajectory_blocked"
                     continue
                 if ally_positions:
                     ally_hit = False
                     for ax, ay, az in ally_positions:
                         da = math.sqrt((det[0] - ax) ** 2 + (det[1] - ay) ** 2 + (det[2] - (az + 90.0)) ** 2)
-                        if da < 420.0 and geom.has_los(det[0], det[1], det[2] + 15.0, ax, ay, az + 120.0, closed_doors=closed_doors):
+                        dt_ally = math.sqrt((tx - ax) ** 2 + (ty - ay) ** 2 + (tz - az) ** 2)
+                        if (da < 650.0 and geom.has_los(det[0], det[1], det[2] + 15.0, ax, ay, az + 120.0, closed_doors=closed_doors)) or (
+                            dt_ally < 650.0 and geom.has_los(tx, ty, tz + 30.0, ax, ay, az + 120.0, closed_doors=closed_doors)
+                        ):
                             ally_hit = True
                             break
                     if ally_hit:
                         best_blocked = "ally_too_close"
                         continue
-            # Acceptable proximity to target (within 520 cm for flash/smoke, 480 cm for frag/decoy)
-            err = math.sqrt((det[0] - tx) ** 2 + (det[1] - ty) ** 2 + (det[2] - tz) ** 2)
-            tol = 580.0 if gtype in ("flash", "smoke") else 480.0
+            tol = 580.0 if gtype in ("flash", "smoke") else 550.0
             if err <= tol:
                 return GrenadePlan(True, "ok", orig, vel, fh, det, ftime, path_pts)
 
+    if force:
+        if best_fallback is not None:
+            return best_fallback[1]
+        horiz = max(1.0, math.hypot(tx - base_orig[0], ty - base_orig[1]))
+        pitch_deg = clamp(math.degrees(math.atan2(tz - base_orig[2], horiz)) + 16.0, -60.0, 70.0)
+        return plan_grenade_dir(geom, thrower_pos, yaw, pitch_deg, power if power > 0.0 else 1.0, gtype, closed_doors)
+
     return GrenadePlan(False, best_blocked)
+
+
+def predict_grenade_sim(
+    geom: MapGeometry,
+    origin: tuple[float, float, float],
+    vel: tuple[float, float, float],
+    gtype: str,
+    closed_doors: set[str] | None,
+    allies: list[dict[str, Any]] | None = None,
+    probes: list[dict[str, Any]] | None = None,
+    *,
+    solved: bool = True,
+    reason: str = "ok",
+) -> dict[str, Any]:
+    """Exact multi-bounce predictor returning UE5-parity dict (bounces, detonation, ally risk, probe damage/flash)."""
+    fh, det, fuse, near_blocked, samples, bounces = simulate_grenade_arc_full(geom, origin, vel, gtype, closed_doors)
+    spd = math.sqrt(vel[0] ** 2 + vel[1] ** 2 + vel[2] ** 2)
+    horiz = max(1e-5, math.hypot(vel[0], vel[1]))
+    yaw_deg = math.degrees(math.atan2(vel[1], vel[0]))
+    pitch_deg = math.degrees(math.atan2(vel[2], horiz))
+    pwr = clamp(spd / max(1.0, GRENADES["throw_speed_cms"]), 0.25, 1.0)
+
+    allies_out: list[dict[str, Any]] = []
+    for a in (allies or []):
+        ax, ay, az = float(a["x"]), float(a["y"]), float(a["z"])
+        d = math.sqrt((det[0] - ax) ** 2 + (det[1] - ay) ** 2 + (det[2] - (az + 90.0)) ** 2)
+        los = geom.has_los(det[0], det[1], det[2] + 15.0, ax, ay, az + 110.0, closed_doors=closed_doors)
+        if not los:
+            continue
+        hp_est = 0.0
+        blind_est = 0.0
+        in_stun = False
+        if gtype == "frag":
+            hp_est, _, stun_s = compute_frag_effect(geom, det, (ax, ay, az), float(a.get("armor", 0.0)), closed_doors)
+            in_stun = stun_s > 0.0
+        elif gtype == "flash":
+            blind_est, _, _ = compute_flash_effect(geom, det, (ax, ay, az + 150.0), float(a.get("yaw", 0.0)), closed_doors)
+        if hp_est > 0.1 or blind_est > 0.05 or in_stun:
+            allies_out.append({
+                "bot_id": str(a.get("bot_id", "")),
+                "is_self": bool(a.get("is_self", False)),
+                "dist_cm": round(d, 1),
+                "los": True,
+                "hp_dmg_est": round(hp_est, 1),
+                "blind_s_est": round(blind_est, 3),
+                "in_stun": in_stun,
+            })
+
+    probes_out: list[dict[str, Any]] = []
+    for pr in (probes or [])[:16]:
+        px, py, pz = float(pr.get("x", 0.0)), float(pr.get("y", 0.0)), float(pr.get("z", 0.0))
+        d = math.sqrt((det[0] - px) ** 2 + (det[1] - py) ** 2 + (det[2] - (pz + 90.0)) ** 2)
+        los = geom.has_los(det[0], det[1], det[2] + 15.0, px, py, pz + 110.0, closed_doors=closed_doors)
+        unarm, _, stun_s = compute_frag_effect(geom, det, (px, py, pz), 0.0, closed_doors) if gtype == "frag" else (0.0, 0.0, 0.0)
+        arm, _, _ = compute_frag_effect(geom, det, (px, py, pz), 100.0, closed_doors) if gtype == "frag" else (0.0, 0.0, 0.0)
+        fl_face = 0.0
+        fl_yaw = 0.0
+        fl_conc = 0.0
+        if gtype == "flash" and los:
+            to_y = yaw_between(px, py, det[0], det[1])
+            fl_face, fl_conc, _ = compute_flash_effect(geom, det, (px, py, pz + 150.0), to_y, closed_doors)
+            if "yaw" in pr and pr["yaw"] is not None:
+                fl_yaw, _, _ = compute_flash_effect(geom, det, (px, py, pz + 150.0), float(pr["yaw"]), closed_doors)
+            else:
+                fl_yaw = fl_face
+        in_smoke = (gtype == "smoke" and math.hypot(det[0] - px, det[1] - py) <= GRENADES["smoke_radius_cm"])
+        probes_out.append({
+            "x": round(px, 1), "y": round(py, 1), "z": round(pz, 1),
+            "dist_cm": round(d, 1),
+            "los": los,
+            "frag_raw_dmg": round(unarm, 1),
+            "frag_hp_unarmored": round(unarm, 1),
+            "frag_hp_armored": round(arm, 1),
+            "in_stun": stun_s > 0.0,
+            "flash_exp_facing": round(fl_face / 3.0, 3) if fl_face > 0.0 else 0.0,
+            "flash_exp_at_yaw": round(fl_yaw / 3.0, 3) if fl_yaw > 0.0 else 0.0,
+            "flash_burn_s": round(fl_yaw * 1.33, 3),
+            "flash_concuss_s": round(fl_conc, 3),
+            "flash_ai_blind_s": round(fl_yaw, 3),
+            "in_smoke": in_smoke,
+        })
+
+    step_n = max(1, len(samples) // 16)
+    compact_path = [{"t": round(s[0], 3), "x": round(s[1], 1), "y": round(s[2], 1), "z": round(s[3], 1)} for s in samples[::step_n]]
+    return {
+        "valid": True,
+        "ok": bool(solved),
+        "reason": reason,
+        "type": gtype,
+        "origin": {"x": round(origin[0], 1), "y": round(origin[1], 1), "z": round(origin[2], 1)},
+        "velocity": {"x": round(vel[0], 1), "y": round(vel[1], 1), "z": round(vel[2], 1)},
+        "yaw": round(yaw_deg, 1),
+        "pitch": round(pitch_deg, 1),
+        "speed": round(spd, 1),
+        "power": round(pwr, 3),
+        "first_hit": {"x": round(fh[0], 1), "y": round(fh[1], 1), "z": round(fh[2], 1)},
+        "detonation": {"x": round(det[0], 1), "y": round(det[1], 1), "z": round(det[2], 1)},
+        "detonate_t": round(fuse, 3),
+        "near_hand_blocked": near_blocked,
+        "bounces": bounces,
+        "path": compact_path,
+        "allies_affected": allies_out,
+        "probes": probes_out,
+    }
 
 
 def compute_frag_effect(

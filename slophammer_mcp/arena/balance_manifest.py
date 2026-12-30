@@ -125,9 +125,9 @@ EXPOSURE = {
 # 3. Movement, Vision & Capsule Constants (cm, cm/s)
 # ---------------------------------------------------------------------------
 MOVEMENT = {
-    "player_walk_cms": 600.0,
+    "player_walk_cms": 470.0,
     "player_sprint_cms": 680.0,
-    "player_crouch_cms": 400.0,
+    "player_crouch_cms": 340.0,
     "player_ads_cms": 300.0,
     "bot_walk_cms": 440.0,
     "bot_sprint_cms": 580.0,

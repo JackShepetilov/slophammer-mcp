@@ -236,7 +236,22 @@ def build_slopreplay_bytes(
                 return False
             rad_ = math.radians(yaw_deg_)
             fwd_dot_ = (vx_ / spd_) * math.cos(rad_) + (vy_ / spd_) * math.sin(rad_)
-            return fwd_dot_ >= 0.707
+            return fwd_dot_ >= 0.75
+
+        # Pre-scan shot timestamps for Slot 0 so FLAG_SPRINTING is NEVER emitted around shooting!
+        op_shot_times: list[float] = []
+        for fr_s in frames:
+            ft_s = float(fr_s["t"])
+            if fr_s.get("op", {}).get("shoot") or any(tr.get("by") == "op" for tr in fr_s.get("tracers", [])):
+                op_shot_times.append(ft_s)
+
+        def _near_op_shot(t_: float) -> bool:
+            for st_ in op_shot_times:
+                if (t_ - 0.30) <= st_ <= (t_ + 0.15):
+                    return True
+                if st_ > (t_ + 0.15):
+                    break
+            return False
 
         # Append +1.8s post-round linger frames (18 frames at 10 Hz) so death ragdolls fall and settle visibly!
         padded_frames = list(frames)
@@ -246,6 +261,8 @@ def build_slopreplay_bytes(
             for step_i in range(1, 19):
                 hold_op = dict(last_fr["op"])
                 hold_op["shoot"] = False
+                hold_op["sprint"] = False
+                hold_op["reload"] = False
                 hold_bots = []
                 for b_item in last_fr.get("bots", []):
                     hb = dict(b_item)
@@ -263,10 +280,11 @@ def build_slopreplay_bytes(
             t = float(fr["t"])
             # Slot 0: Operative (UE5 capsule center Z: floor + 60 cm crouched vs floor + 90 cm standing)
             # Compute vz strictly from floor_z (NEVER capsule half-height delta!) and clamp ground ramp vz
-            # below UE5's 95 cm/s MOVE_Falling threshold so crouch/ramps never trigger fake jump animations!
+            # below UE5's 190 cm/s MOVE_Falling threshold so crouch/ramps never trigger fake jump animations!
             op = fr["op"]
             op_alive = bool(op.get("alive", True)) and float(op.get("hp", 0)) > 0.0
             op_crouch = op_alive and bool(op.get("crouch"))
+            op_reload = op_alive and bool(op.get("reload", False))
             op_fz = float(op["z"])
             ox, oy, oz = float(op["x"]), float(op["y"]), op_fz + (60.0 if op_crouch else 90.0)
             vx = vy = vz = 0.0
@@ -280,12 +298,29 @@ def build_slopreplay_bytes(
             fl = FLAG_IS_PLAYER | (FLAG_ALIVE if op_alive else FLAG_DEAD)
             if op_crouch:
                 fl |= FLAG_CROUCHED
-            if op_alive and not op_crouch and not op.get("ads") and not op.get("shoot") and _is_forward_sprint(vx, vy, float(op.get("yaw", 0.0)), 490.0):
+            op_explicit_sprint = op.get("sprint")
+            want_op_sprint = (
+                bool(op_explicit_sprint)
+                if op_explicit_sprint is not None
+                else _is_forward_sprint(vx, vy, float(op.get("yaw", 0.0)), 615.0)
+            )
+            if (
+                op_alive
+                and want_op_sprint
+                and not op_crouch
+                and not op_reload
+                and not op.get("ads")
+                and not op.get("shoot")
+                and not _near_op_shot(t)
+                and _is_forward_sprint(vx, vy, float(op.get("yaw", 0.0)), 490.0)
+            ):
                 fl |= FLAG_SPRINTING
             if op_alive and op.get("ads"):
                 fl |= FLAG_AIMING_ADS
             if op_alive and op.get("shoot"):
                 fl |= FLAG_FIRING
+            if op_reload:
+                fl |= FLAG_RELOADING
             if op_alive and float(op.get("blind", 0.0)) > 0.15:
                 fl |= FLAG_FLASHED
             actor_frames_bytes += _pack_actor_frame(
@@ -397,6 +432,17 @@ def build_slopreplay_bytes(
                 vy_k = float(ev.get("y", 0.0))
                 vz_k = float(ev.get("z", 0.0))
                 evs.append((et, EV_KILL, 0, tslot, (0.0, 0.0, 0.0), (vx_k, vy_k, vz_k), 0.0, 6, 0, cause_lbl, str(ev.get("zone_id", ""))))
+            elif kind == "player_killed":
+                kid = str(ev.get("killer_id", ""))
+                kslot = 0 if kid == "player" else bot_id_to_slot.get(kid, 255)
+                cause_lbl = str(ev.get("weapon") or "gun")
+                efl_k = 2 | (1 if ev.get("hs") else 0) | (4 if kslot == 0 else 0)
+                evs.append((
+                    et, EV_KILL, kslot, 0,
+                    (float(ev.get("kx", 0.0)), float(ev.get("ky", 0.0)), float(ev.get("kz", 0.0))),
+                    (float(ev.get("x", 0.0)), float(ev.get("y", 0.0)), float(ev.get("z", 0.0))),
+                    0.0, efl_k, 0, cause_lbl, "",
+                ))
             elif kind == "grenade_throw":
                 by_pl = bool(ev.get("by_player", False))
                 sub = 0 if by_pl else bot_id_to_slot.get(str(ev.get("thrower_id", "")), 255)
@@ -441,6 +487,47 @@ def build_slopreplay_bytes(
                 evs.append((et, EV_SMOKE_DEPLOY, 0 if ev.get("by_player") else 1, 255, (float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("z", 0))), (0, 0, 0), 460.0, 0, 0, "smoke", str(ev.get("zone_id", ""))))
             elif kind == "commander_down":
                 evs.append((et, EV_ROUND_MARKER, 0, 1, (0, 0, 0), (0, 0, 0), 0.0, 6, 0, "commander_down", str(ev.get("active_exit_id", ""))))
+
+        # Compact tactical HUD state snapshots (round clock, phase, terminals, plant/extract/defuse, ammo, grenades)
+        last_hud_sig = ""
+        last_hud_t = -99.0
+        for fr in frames:
+            t_h = float(fr["t"])
+            op_h = fr.get("op") or {}
+            terms_h = fr.get("terms") or {}
+            tm_parts = []
+            for tid_h in sorted(terms_h.keys()):
+                tv = terms_h[tid_h]
+                t_st = str(tv[0]) if isinstance(tv, (list, tuple)) and len(tv) > 0 else "idle"
+                t_rem = float(tv[1]) if isinstance(tv, (list, tuple)) and len(tv) > 1 else 0.0
+                tm_parts.append(f"{tid_h}:{t_st}:{t_rem:.1f}")
+            tm_str = ",".join(tm_parts)
+            am_h = int(op_h.get("ammo", -1))
+            rs_h = int(op_h.get("res", -1))
+            mg_h = int(op_h.get("mag", -1))
+            fg_h = int(op_h.get("fg", -1))
+            fl_h = int(op_h.get("fl", -1))
+            sm_h = int(op_h.get("sm", -1))
+            c2_h = int(op_h.get("c2", -1))
+            pl_h = float(op_h.get("plant_p", 0.0))
+            pt_h = str(op_h.get("plant_tid", "") or "")
+            ex_h = float(op_h.get("ext_p", 0.0))
+            ee_h = str(fr.get("ext_id", "") or "")
+            df_h = float(fr.get("defuse_p", 0.0))
+            ph_h = str(fr.get("phase", "combat") or "combat")
+            tp_h = 1 if fr.get("tp") else 0
+            rt_h = float(fr.get("rt", max(0.0, 150.0 - t_h)))
+            # Change-detect on non-clock fields OR every 0.5s for smooth clock/progress bars
+            core_sig = f"{ph_h}|{tp_h}|{am_h}|{rs_h}|{mg_h}|{fg_h}|{fl_h}|{sm_h}|{c2_h}|{pl_h:.2f}|{pt_h}|{ex_h:.2f}|{ee_h}|{df_h:.2f}|{tm_str}"
+            if core_sig != last_hud_sig or (t_h - last_hud_t) >= 0.50:
+                last_hud_sig = core_sig
+                last_hud_t = t_h
+                detail_str = (
+                    f"rt={rt_h:.1f};tp={tp_h};ph={ph_h};am={am_h};rs={rs_h};mg={mg_h};"
+                    f"fg={fg_h};fl={fl_h};sm={sm_h};c2={c2_h};"
+                    f"pl={pl_h:.2f};pt={pt_h};ex={ex_h:.2f};ee={ee_h};df={df_h:.2f};tm={tm_str}"
+                )
+                evs.append((t_h, EV_ROUND_MARKER, 0, 255, (0, 0, 0), (0, 0, 0), rt_h, 0, 0, "hud_state", detail_str))
 
         evs.sort(key=lambda x: x[0])
         buf += struct.pack("<i", len(evs))

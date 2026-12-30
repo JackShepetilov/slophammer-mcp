@@ -36,7 +36,9 @@ from .combat import (
     cs_falloff,
     dist_factor_exposure,
     lerp,
+    plan_grenade_dir,
     plan_grenade_throw,
+    predict_grenade_sim,
     yaw_between,
 )
 from .geometry import MapGeometry
@@ -75,6 +77,7 @@ class BotState:
     x: float
     y: float
     z: float
+    name: str = ""
     yaw: float = 180.0
     vx: float = 0.0
     vy: float = 0.0
@@ -369,6 +372,10 @@ class UrbanEscapeSim:
         self.active_extraction_id = ""
         self.extraction_strategy = "camp_exit"
         self.promotion_active = False
+        self.promotion_count = 0
+        self.active_protocols: list[str] = []
+        self.override_pick_count = 0
+        self.assault_pick_count = 0
         self.aimed_slots = EXPOSURE["max_aimed_shooters"]
         self.directive = "Default"
 
@@ -460,9 +467,12 @@ class UrbanEscapeSim:
                 + ECONOMY["ai_armor_price"][atier]
                 + gcnt * ECONOMY["ai_grenade_price"].get(gtype, 200)
             )
+            default_callsigns = ("BARON", "VIPER", "ROOK", "KESTREL", "SLEDGE", "WRAITH")
+            raw_callsign = str(p.get("name") or p.get("callsign") or p.get("nickname") or "").strip().upper()[:14]
+            callsign = raw_callsign if raw_callsign else ("BARON" if is_king else default_callsigns[slot % len(default_callsigns)])
             self.bots.append(
                 BotState(
-                    slot=slot, id=f"bot_{slot}", role=role, is_king=is_king, squad=squads[slot],
+                    slot=slot, id=f"bot_{slot}", name=callsign, role=role, is_king=is_king, squad=squads[slot],
                     x=sx, y=sy, z=sz, yaw=180.0, hp=max_hp, max_hp=max_hp,
                     armor=100.0 if atier >= 1 else 0.0, has_helmet=(atier >= 2), armor_tier=atier,
                     weapon_id=wid, grenades=gcnt, grenade_type=gtype, spent_cash=cost,
@@ -776,27 +786,21 @@ class UrbanEscapeSim:
             b.suppress_until = self.time_s + max(0.3, float(sec or 2.0))
             return True
 
-        def _throw(bid: Any, x: Any, y: Any, z: Any, gtype: str | None = None, profile: str = "footsteps") -> tuple[bool, str]:
-            b = _get_bot(bid)
-            if not b:
-                return False, "bot_not_found"
-            if not b.alive:
-                return False, "bot_dead"
-            if b.grenades <= 0:
-                b.last_grenade_blocked_reason = "no_grenades"
-                return False, "no_grenades"
-            gt = (gtype or b.grenade_type or "frag").lower()
-            if b.grenade_type and gtype and b.grenade_type != gt:
-                b.last_grenade_blocked_reason = "no_grenades"
-                return False, "no_grenades"
-            if b.grenade_cd_s > 0.0:
-                b.last_grenade_blocked_reason = "cooldown"
-                return False, "cooldown"
-            allies = [(ob.x, ob.y, ob.z) for ob in self.bots if ob.alive and ob.id != b.id]
-            plan = plan_grenade_throw(self.geom, (b.x, b.y, b.z), (float(x), float(y), float(z)), gt, self._closed_doors(), allies)
-            if not plan.ok:
-                b.last_grenade_blocked_reason = plan.reason
-                return False, plan.reason
+        def _parse_throw_opts(opts: Any) -> tuple[bool, bool, float, str]:
+            d = lua_to_py(opts) if opts is not None else {}
+            if not isinstance(d, dict):
+                return True, False, 0.0, "auto"
+            allow_ff = True
+            if "safe" in d and bool(d["safe"]):
+                allow_ff = False
+            if "allow_ff" in d:
+                allow_ff = bool(d["allow_ff"])
+            force = bool(d.get("force", False))
+            power = float(d.get("power", 0.0) or 0.0)
+            arc = str(d.get("arc", "auto") or "auto").lower()
+            return allow_ff, force, power, arc
+
+        def _commit_bot_grenade(b: BotState, gt: str, plan: Any, target_xyz: tuple[float, float, float], profile: str = "footsteps") -> tuple[bool, str]:
             b.grenades -= 1
             if b.grenades == 0:
                 b.grenade_type = ""
@@ -834,7 +838,7 @@ class UrbanEscapeSim:
             if vm_def is not None:
                 ev_gt: dict[str, Any] = {
                     "type": "bot_grenade_thrown", "bot_id": b.id, "role": b.role,
-                    "grenade_type": gt, "x": round(float(x), 1), "y": round(float(y), 1), "z": round(float(z), 1),
+                    "grenade_type": gt, "x": round(target_xyz[0], 1), "y": round(target_xyz[1], 1), "z": round(target_xyz[2], 1),
                     "remaining_grenades": b.grenades,
                 }
                 if gt == "decoy":
@@ -843,13 +847,112 @@ class UrbanEscapeSim:
                 vm_def.call_hook("on_event", self._build_defender_ctx(), ev_gt)
             return True, "ok"
 
-        def can_throw_grenade(bid: Any, x: Any, y: Any, z: Any, gtype: Any = "flash") -> tuple[bool, str]:
+        def _throw(bid: Any, x: Any, y: Any, z: Any, gtype: str | None = None, profile: str = "footsteps", opts: Any = None) -> tuple[bool, str]:
+            b = _get_bot(bid)
+            if not b:
+                return False, "bot_not_found"
+            if not b.alive:
+                return False, "bot_dead"
+            if b.grenades <= 0:
+                b.last_grenade_blocked_reason = "no_grenades"
+                return False, "no_grenades"
+            gt = (gtype or b.grenade_type or "frag").lower()
+            if b.grenade_type and gtype and b.grenade_type != gt:
+                b.last_grenade_blocked_reason = "no_grenades"
+                return False, "no_grenades"
+            if b.grenade_cd_s > 0.0:
+                b.last_grenade_blocked_reason = "cooldown"
+                return False, "cooldown"
+            allow_ff, force, power, arc = _parse_throw_opts(opts)
+            allies = [(ob.x, ob.y, ob.z) for ob in self.bots if ob.alive and ob.id != b.id]
+            plan = plan_grenade_throw(
+                self.geom, (b.x, b.y, b.z), (float(x), float(y), float(z)), gt, self._closed_doors(), allies,
+                allow_ff=allow_ff, force=force, power=power, arc=arc,
+            )
+            if not plan.ok:
+                b.last_grenade_blocked_reason = plan.reason
+                return False, plan.reason
+            return _commit_bot_grenade(b, gt, plan, (float(x), float(y), float(z)), profile)
+
+        def bot_throw_dir(bid: Any, gtype: Any, yaw: Any, pitch: Any, power: Any = 1.0, opts: Any = None) -> tuple[bool, str]:
+            b = _get_bot(bid)
+            if not b:
+                return False, "bot_not_found"
+            if not b.alive:
+                return False, "bot_dead"
+            if b.grenades <= 0:
+                b.last_grenade_blocked_reason = "no_grenades"
+                return False, "no_grenades"
+            gt_raw = str(gtype or "default").lower().strip()
+            gt = (b.grenade_type or "frag").lower() if gt_raw in ("", "default") else gt_raw
+            if b.grenade_type and gt_raw not in ("", "default") and b.grenade_type != gt:
+                b.last_grenade_blocked_reason = "no_grenades"
+                return False, "no_grenades"
+            if b.grenade_cd_s > 0.0:
+                b.last_grenade_blocked_reason = "cooldown"
+                return False, "cooldown"
+            prof = "footsteps"
+            d_opts = lua_to_py(opts) if opts is not None else {}
+            if isinstance(d_opts, dict) and d_opts.get("profile"):
+                prof = str(d_opts["profile"])
+            plan = plan_grenade_dir(self.geom, (b.x, b.y, b.z), float(yaw), float(pitch), float(power or 1.0), gt, self._closed_doors())
+            return _commit_bot_grenade(b, gt, plan, plan.detonate_pos, prof)
+
+        def can_throw_grenade(bid: Any, x: Any, y: Any, z: Any, gtype: Any = "flash", opts: Any = None) -> tuple[bool, str]:
             b = _get_bot(bid)
             if not b or not b.alive:
                 return False, "bot_dead"
+            allow_ff, force, power, arc = _parse_throw_opts(opts)
             allies = [(ob.x, ob.y, ob.z) for ob in self.bots if ob.alive and ob.id != b.id]
-            plan = plan_grenade_throw(self.geom, (b.x, b.y, b.z), (float(x), float(y), float(z)), str(gtype or "flash").lower(), self._closed_doors(), allies)
+            plan = plan_grenade_throw(
+                self.geom, (b.x, b.y, b.z), (float(x), float(y), float(z)), str(gtype or "flash").lower(),
+                self._closed_doors(), allies, allow_ff=allow_ff, force=force, power=power, arc=arc,
+            )
             return plan.ok, plan.reason
+
+        def predict_grenade_lua(spec_raw: Any) -> Any:
+            spec = lua_to_py(spec_raw) if spec_raw is not None else {}
+            if not isinstance(spec, dict):
+                return py_to_lua(def_vm_holder[0].rt, {"valid": False, "ok": False, "reason": "invalid_args"})
+            b = _get_bot(spec.get("bot_id")) if spec.get("bot_id") else None
+            gt = str(spec.get("type") or (b.grenade_type if b and b.grenade_type else "frag")).lower()
+            if gt == "default":
+                gt = (b.grenade_type if b and b.grenade_type else "frag").lower()
+            closed = self._closed_doors()
+            has_orig = ("x" in spec and "y" in spec and spec["x"] is not None and spec["y"] is not None)
+            if "yaw" in spec and "pitch" in spec and spec["yaw"] is not None and spec["pitch"] is not None:
+                pwr = float(spec.get("power") or 1.0)
+                if has_orig:
+                    orig = (float(spec["x"]), float(spec["y"]), float(spec.get("z", 0.0)))
+                    yr = math.radians(float(spec["yaw"]))
+                    pr = math.radians(max(-85.0, min(85.0, float(spec["pitch"]))))
+                    spd = GRENADES["throw_speed_cms"] * max(0.25, min(1.0, pwr))
+                    vel = (spd * math.cos(pr) * math.cos(yr), spd * math.cos(pr) * math.sin(yr), spd * math.sin(pr))
+                elif b:
+                    p = plan_grenade_dir(self.geom, (b.x, b.y, b.z), float(spec["yaw"]), float(spec["pitch"]), pwr, gt, closed)
+                    orig, vel = p.start_pos, p.velocity
+                else:
+                    return py_to_lua(def_vm_holder[0].rt, {"valid": False, "ok": False, "reason": "missing_origin"})
+                solved, reason = True, "ok"
+            else:
+                tx = float(spec.get("target_x", 0.0))
+                ty = float(spec.get("target_y", 0.0))
+                tz = float(spec.get("target_z", 0.0))
+                tpos = (float(spec["x"]), float(spec["y"]), float(spec.get("z", 0.0)) - 145.0) if has_orig else ((b.x, b.y, b.z) if b else None)
+                if tpos is None:
+                    return py_to_lua(def_vm_holder[0].rt, {"valid": False, "ok": False, "reason": "missing_origin_or_bot_id"})
+                p = plan_grenade_throw(
+                    self.geom, tpos, (tx, ty, tz), gt, closed, None,
+                    allow_ff=True, force=True, power=float(spec.get("power") or 0.0), arc=str(spec.get("arc") or "auto"),
+                )
+                orig, vel, solved, reason = p.start_pos, p.velocity, p.ok, p.reason
+            allies_info = [
+                {"bot_id": ob.id, "is_self": (b is not None and ob.id == b.id), "x": ob.x, "y": ob.y, "z": ob.z, "yaw": ob.yaw, "armor": ob.armor}
+                for ob in self.bots if ob.alive
+            ]
+            probes = spec.get("probes") if isinstance(spec.get("probes"), list) else []
+            res = predict_grenade_sim(self.geom, orig, vel, gt, closed, allies_info, probes, solved=solved, reason=reason)
+            return py_to_lua(def_vm_holder[0].rt, res)
 
         def bot_defuse_terminal(bid: Any, tid: Any = None) -> tuple[bool, str]:
             b = _get_bot(bid)
@@ -1226,12 +1329,14 @@ class UrbanEscapeSim:
             "bot_suppress": bot_suppress,
             "bot_stop": bot_stop,
             "bot_tuck_weapon": bot_tuck_weapon,
-            "bot_throw_grenade": lambda bid, x, y, z: _throw(bid, x, y, z, None),
-            "bot_throw_frag": lambda bid, x, y, z: _throw(bid, x, y, z, "frag"),
-            "bot_throw_flash": lambda bid, x, y, z: _throw(bid, x, y, z, "flash"),
-            "bot_throw_smoke": lambda bid, x, y, z: _throw(bid, x, y, z, "smoke"),
+            "bot_throw_grenade": lambda bid, x, y, z, opts=None: _throw(bid, x, y, z, None, "footsteps", opts),
+            "bot_throw_frag": lambda bid, x, y, z, opts=None: _throw(bid, x, y, z, "frag", "footsteps", opts),
+            "bot_throw_flash": lambda bid, x, y, z, opts=None: _throw(bid, x, y, z, "flash", "footsteps", opts),
+            "bot_throw_smoke": lambda bid, x, y, z, opts=None: _throw(bid, x, y, z, "smoke", "footsteps", opts),
+            "bot_throw_dir": bot_throw_dir,
             "bot_throw_decoy": lambda bid, x, y, z, prof="footsteps", _delay=0.0, _opts=None: _throw(bid, x, y, z, "decoy", str(prof or "footsteps")),
             "can_throw_grenade": can_throw_grenade,
+            "predict_grenade": predict_grenade_lua,
             "bot_defuse_terminal": bot_defuse_terminal,
             "cancel_defuse": cancel_defuse,
             "set_auto_defuse": lambda _flag: False,
@@ -1350,39 +1455,28 @@ class UrbanEscapeSim:
                 return False, "dead"
             if self.op.grenades.get(gt, 0) <= 0:
                 return False, "no_grenades"
-            if self.op.grenade_cd_s > 0.0:
+            if self.op.grenade_cd_s > 0.0 or self.op.throw_windup_s > 0.0 or self.op.throw_recover_s > 0.0:
                 return False, "cooldown"
+            if self.op.reload_remaining_s > 0.0:
+                return False, "reloading"
             plan = plan_grenade_throw(self.geom, (self.op.x, self.op.y, self.op.z), (float(x), float(y), float(z)), gt, self._closed_doors(), None)
             if not plan.ok:
                 return False, plan.reason
+            # UE5 parity: strict 2-stage throw (0.42s windup -> release -> 0.48s weapon re-equip recovery).
+            # Zero firing, ADS, sprint, or reload permitted across the full 0.90s throw window!
             self.op.grenades[gt] -= 1
-            self.op.grenade_cd_s = 1.5
-            self.op.refire_cd_s = max(self.op.refire_cd_s, 0.45)
-            gid = self.next_grenade_id
-            self.next_grenade_id += 1
-            init_spd = plan.path[0][4] if plan.path else math.sqrt(plan.velocity[0]**2 + plan.velocity[1]**2 + plan.velocity[2]**2)
-            self.active_grenades.append(
-                ActiveGrenade(
-                    gtype=gt, by_player=True, thrower_id="operative",
-                    start=plan.start_pos, pos=plan.start_pos, det_pos=plan.detonate_pos,
-                    spawn_t=self.time_s, det_t=self.time_s + plan.flight_time_s,
-                    gid=gid, speed=init_spd, path=plan.path,
-                )
-            )
-            self.events_log.append({
-                "t": round(self.time_s, 2),
-                "type": "grenade_throw",
-                "gid": gid,
-                "by_player": True,
-                "thrower_id": "operative",
-                "grenade_type": gt,
-                "x": round(plan.start_pos[0], 1),
-                "y": round(plan.start_pos[1], 1),
-                "z": round(plan.start_pos[2], 1),
-                "tx": round(plan.detonate_pos[0], 1),
-                "ty": round(plan.detonate_pos[1], 1),
-                "tz": round(plan.detonate_pos[2], 1),
-            })
+            self.op.grenade_cd_s = 1.65
+            self.op.throw_windup_s = 0.42
+            self.op.refire_cd_s = max(self.op.refire_cd_s, 0.92)
+            self.op.is_sprinting_now = False
+            self.op.ads_alpha = 0.0
+            self.op.pending_throw = {
+                "gt": gt,
+                "tx": float(x),
+                "ty": float(y),
+                "tz": float(z),
+                "plan": plan,
+            }
             return True, "ok"
 
         def door_interact(did: Any, action: Any) -> tuple[bool, str]:
@@ -1463,11 +1557,14 @@ class UrbanEscapeSim:
             return True
 
         def choose_promotion(proto: Any) -> tuple[bool, str]:
-            if self.promotion_active:
+            if self.promotion_count >= 2:
                 return False, "already_promoted"
             p = str(proto or "assault").lower()
             if p in ("assault", "sonar", "echolocation", "override"):
-                self.op.cmd.promotion_choice = "sonar" if p == "echolocation" else p
+                norm = "sonar" if p == "echolocation" else p
+                if norm == "sonar" and "sonar" in self.active_protocols:
+                    return False, "already_active"
+                self.op.cmd.promotion_choice = norm
                 return True, "ok"
             return False, "invalid_protocol"
 
@@ -1496,6 +1593,8 @@ class UrbanEscapeSim:
         def reload_weapon() -> tuple[bool, str]:
             if not self.op.alive:
                 return False, "dead"
+            if self.op.throw_windup_s > 0.0 or self.op.throw_recover_s > 0.0:
+                return False, "throwing_grenade"
             if self.op.reload_remaining_s > 0.0:
                 return False, "already_reloading"
             w = WEAPONS[self.op.weapon_id]
@@ -1672,12 +1771,12 @@ class UrbanEscapeSim:
         for b in self.bots:
             bz = self.geom.zone_at(b.x, b.y, b.z)
             bots_ctx.append({
-                "slot": b.slot, "id": b.id, "bot_id": b.id, "role": b.role,
+                "slot": b.slot, "id": b.id, "bot_id": b.id, "name": b.name or b.id, "role": b.role,
                 "is_king": b.is_king, "is_commander": b.is_king,
                 "weapon": b.weapon_id, "armor_tier": b.armor_tier,
                 "armor": round(b.armor, 1), "max_armor": 100.0 if b.armor_tier >= 1 else 0.0,
                 "has_helmet": b.has_helmet,
-                "grenade_type": b.grenade_type, "grenades": b.grenades,
+                "grenade_type": (b.grenade_type if b.grenades > 0 else ""), "grenades": b.grenades,
                 "squad": b.squad, "alive": b.alive,
                 "hp": round(b.hp, 1), "max_hp": b.max_hp,
                 "shield": round(b.armor, 1), "max_shield": 100.0 if b.armor_tier >= 1 else 0.0,
@@ -1729,6 +1828,8 @@ class UrbanEscapeSim:
             "round_time_remaining_s": round(self.round_time_remaining_s, 2),
             "auto_defuse_enabled": False,
             "promotion_active": self.promotion_active,
+            "promotion_count": self.promotion_count,
+            "active_protocols": list(self.active_protocols),
             "extraction_active": self.extraction_active,
             "extraction_time_remaining_s": round(self.extraction_time_remaining_s, 2),
             "extraction_timer_paused": bool(self.extraction_active and self.timer_paused),
@@ -1954,6 +2055,8 @@ class UrbanEscapeSim:
                     d.remote_close_cd_until = self.time_s + OBJECTIVES["door_lock_cd_s"]
         if self.lock_mode == "room_lockdown":
             self.lock_circuit_cd_rem = OBJECTIVES["lock_circuit_cd_s"]
+        elif self.lock_mode == "windup":
+            self.lock_circuit_cd_rem = max(self.lock_circuit_cd_rem, 4.0)
         self.lock_mode = "none"
         self.locked_room = ""
         self.pending_room = ""
@@ -2040,6 +2143,51 @@ class UrbanEscapeSim:
         self.active_decoys = [dc for dc in self.active_decoys if dc.alive and dc.expire_t > self.time_s]
         closed = self._closed_doors()
 
+        # Advance 2-stage operative grenade windup -> physical release -> 0.48s weapon-draw lockout
+        if self.op.pending_throw is not None:
+            if not self.op.alive:
+                self.op.pending_throw = None
+                self.op.throw_windup_s = 0.0
+            else:
+                self.op.throw_windup_s = max(0.0, self.op.throw_windup_s - dt)
+                if self.op.throw_windup_s <= 0.0:
+                    pt = self.op.pending_throw
+                    self.op.pending_throw = None
+                    gt = str(pt["gt"])
+                    fresh_plan = plan_grenade_throw(
+                        self.geom, (self.op.x, self.op.y, self.op.z),
+                        (float(pt["tx"]), float(pt["ty"]), float(pt["tz"])),
+                        gt, closed, None,
+                    )
+                    plan = fresh_plan if fresh_plan.ok else pt["plan"]
+                    self.op.throw_recover_s = 0.48
+                    self.op.refire_cd_s = max(self.op.refire_cd_s, 0.48)
+                    gid = self.next_grenade_id
+                    self.next_grenade_id += 1
+                    init_spd = plan.path[0][4] if plan.path else math.sqrt(plan.velocity[0]**2 + plan.velocity[1]**2 + plan.velocity[2]**2)
+                    self.active_grenades.append(
+                        ActiveGrenade(
+                            gtype=gt, by_player=True, thrower_id="operative",
+                            start=plan.start_pos, pos=plan.start_pos, det_pos=plan.detonate_pos,
+                            spawn_t=self.time_s, det_t=self.time_s + plan.flight_time_s,
+                            gid=gid, speed=init_spd, path=plan.path,
+                        )
+                    )
+                    self.events_log.append({
+                        "t": round(self.time_s, 2),
+                        "type": "grenade_throw",
+                        "gid": gid,
+                        "by_player": True,
+                        "thrower_id": "operative",
+                        "grenade_type": gt,
+                        "x": round(plan.start_pos[0], 1),
+                        "y": round(plan.start_pos[1], 1),
+                        "z": round(plan.start_pos[2], 1),
+                        "tx": round(plan.detonate_pos[0], 1),
+                        "ty": round(plan.detonate_pos[1], 1),
+                        "tz": round(plan.detonate_pos[2], 1),
+                    })
+
         still_flying: list[ActiveGrenade] = []
         for g in self.active_grenades:
             # Evaluate exact physical parabolic trajectory (with real wall/floor bounces!)
@@ -2078,7 +2226,7 @@ class UrbanEscapeSim:
                         if ang <= GRENADES["flash_spot_fov_half_deg"] and self.geom.has_los(b.x, b.y, b.eye_z, g.pos[0], g.pos[1], g.pos[2], closed_doors=closed):
                             g.spotted_by_bots.add(b.id)
                             self._emit_event({
-                                "type": "grenade_spotted", "bot_id": b.id, "role": b.role,
+                                "type": "grenade_spotted", "bot_id": b.id, "name": b.name or b.id, "role": b.role,
                                 "grenade_type": "flash", "x": round(g.pos[0], 1), "y": round(g.pos[1], 1), "z": round(g.pos[2], 1),
                                 "zone_id": self.geom.zone_at(g.pos[0], g.pos[1], g.pos[2]),
                                 "bot_zone_id": self.geom.zone_at(b.x, b.y, b.z),
@@ -2120,6 +2268,14 @@ class UrbanEscapeSim:
                         self.op.armor = new_arm
                         if self.op.hp <= 0.0:
                             self.op.alive = False
+                            self.events_log.append({
+                                "t": round(self.time_s, 2), "type": "player_killed",
+                                "killer_id": "player" if g.by_player else (g.thrower_id or "bot_0"),
+                                "weapon": "frag", "hs": False,
+                                "kx": round(dx, 1), "ky": round(dy, 1), "kz": round(dz, 1),
+                                "x": round(self.op.x, 1), "y": round(self.op.y, 1),
+                                "z": round(self.op.z + (60.0 if self.op.is_crouching else 90.0), 1),
+                            })
                         if g.by_player:
                             self.self_frag_dmg_to_op += hd
                         else:
@@ -2132,7 +2288,7 @@ class UrbanEscapeSim:
                                 tb_thrower.hits_landed += 1
                                 d_gr = math.hypot(self.op.x - dx, self.op.y - dy)
                                 self._emit_event({
-                                    "type": "bot_hit_player", "bot_id": tb_thrower.id, "role": tb_thrower.role,
+                                    "type": "bot_hit_player", "bot_id": tb_thrower.id, "name": tb_thrower.name or tb_thrower.id, "role": tb_thrower.role,
                                     "weapon": "frag", "zone_id": self.geom.zone_at(self.op.x, self.op.y, self.op.z),
                                     "distance_cm": round(d_gr, 1), "source": "grenade",
                                 }, def_vm, att_vm, True, False)
@@ -2179,9 +2335,9 @@ class UrbanEscapeSim:
                         b.concuss_remaining_s = max(b.concuss_remaining_s, cs)
                         if b.defuse_terminal_id:
                             b.defuse_progress_s = 0.0
-                            self._emit_event({"type": "defuse_interrupted", "door_id": b.defuse_terminal_id, "bot_id": b.id, "reason": "flashed"}, def_vm, att_vm, True, False)
+                            self._emit_event({"type": "defuse_interrupted", "door_id": b.defuse_terminal_id, "bot_id": b.id, "name": b.name or b.id, "role": b.role, "reason": "flashed"}, def_vm, att_vm, True, False)
                         self._emit_event({
-                            "type": "bot_flashed", "bot_id": b.id, "role": b.role,
+                            "type": "bot_flashed", "bot_id": b.id, "name": b.name or b.id, "role": b.role,
                             "source": "player" if g.by_player else "ai",
                             "by_player": g.by_player, "thrower_id": g.thrower_id,
                             "x": round(dx, 1), "y": round(dy, 1), "z": round(dz, 1),
@@ -2246,9 +2402,12 @@ class UrbanEscapeSim:
         # 1. Operative movement + physical strafe inertia (UE5 parity: NO omni-sprint!)
         op = self.op
         if op.alive:
+            was_sprinting = op.is_sprinting_now
+            op.is_sprinting_now = False
             w_spec = WEAPONS[op.weapon_id]
-            walk_cap = MOVEMENT["player_walk_cms"] * w_spec.walk_speed_scale
+            walk_cap = MOVEMENT["player_walk_cms"] * w_spec.walk_speed_scale * (1.18 if op.assault_active else 1.0)
             max_spd = op.max_move_speed()
+            throwing_now = (op.throw_windup_s > 0.0) or (op.throw_recover_s > 0.0)
             if op.plant_progress_s > 0.0 or op.extract_progress_s > 0.0 or op.cctv_hack_progress_s > 0.0:
                 op.vx, op.vy = 0.0, 0.0
                 op.path.clear()
@@ -2267,7 +2426,7 @@ class UrbanEscapeSim:
                     op.path.clear()
                     op.vx = op.vy = 0.0
                 else:
-                    # Forward-only sprint gate (matches UE5 ShooterCharacter: no sideways/backwards omni-sprint, no sprint while firing/ADS)
+                    # Forward-only sprint gate + realistic directional walk/strafe/backpedal speed caps!
                     tx, ty, _tz = op.path[0]
                     mdx, mdy = tx - op.x, ty - op.y
                     mdist = math.hypot(mdx, mdy)
@@ -2275,15 +2434,32 @@ class UrbanEscapeSim:
                     if mdist > 1e-3:
                         rad_y = math.radians(op.yaw)
                         fwd_dot = (mdx / mdist) * math.cos(rad_y) + (mdy / mdist) * math.sin(rad_y)
-                        firing_veto = (op.refire_cd_s > 0.0) or (op.burst_pause_s > 0.0)
-                        if fwd_dot < 0.707 or op.ads_alpha > 0.20 or firing_veto:
+                        firing_veto = (
+                            (op.refire_cd_s > 0.0)
+                            or (op.burst_pause_s > 0.0)
+                            or ((self.time_s - op.last_shot_t) < 0.30)
+                            or (op.sprint_out_s > 0.0)
+                            or (op.reload_remaining_s > 0.0)
+                            or throwing_now
+                        )
+                        if fwd_dot < 0.75 or op.ads_alpha > 0.15 or firing_veto or op.is_crouching:
                             path_spd = min(path_spd, walk_cap)
-                        if fwd_dot < -0.25 and not op.is_crouching:
-                            path_spd = min(path_spd, walk_cap * 0.85)
+                        elif op.cmd.stance == "sprint" and path_spd > walk_cap + 10.0:
+                            op.is_sprinting_now = True
+                        if not op.is_sprinting_now and not op.is_crouching:
+                            if fwd_dot < -0.25:
+                                path_spd = min(path_spd, walk_cap * 0.70)
+                            elif fwd_dot < 0.55:
+                                path_spd = min(path_spd, walk_cap * 0.78)
+                            if op.reload_remaining_s > 0.0 or throwing_now:
+                                path_spd = min(path_spd, walk_cap * 0.78)
+                            elif firing_veto:
+                                path_spd = min(path_spd, walk_cap * 0.84)
                     op.x, op.y, op.z, op.vx, op.vy, _ = self._move_entity_along_path(op.x, op.y, op.z, op.path, path_spd, dt, True, is_player=True)
             elif op.cmd.strafe_mode != "none":
                 # Tactical combat strafe perpendicular to facing yaw (never sprint speed laterally!)
-                strafe_spd = min(max_spd, walk_cap)
+                strafe_mult = 0.72 if (op.reload_remaining_s > 0.0 or throwing_now) else 0.78
+                strafe_spd = min(max_spd, walk_cap * strafe_mult)
                 if op.cmd.strafe_mode == "adad":
                     op.strafe_flip_timer_s -= dt
                     if op.strafe_flip_timer_s <= 0.0:
@@ -2318,11 +2494,14 @@ class UrbanEscapeSim:
                 op.vx *= 0.4
                 op.vy *= 0.4
 
+            if was_sprinting and not op.is_sprinting_now:
+                op.sprint_out_s = max(op.sprint_out_s, 0.16)
+
             # Footstep acoustics (crouch is 100% silent!)
             spd = math.hypot(op.vx, op.vy)
             if spd > 80.0 and not op.is_crouching and int(self.time_s * 20) % 11 == 0:
-                rng_cm = 2800.0 if op.cmd.stance == "sprint" else 1650.0
-                self._emit_sound(True, "movement_heard", op.cmd.stance, op.x, op.y, op.z, rng_cm)
+                rng_cm = 2800.0 if op.is_sprinting_now else 1650.0
+                self._emit_sound(True, "movement_heard", "sprint" if op.is_sprinting_now else "walk", op.x, op.y, op.z, rng_cm)
 
         # 2. Defender bots movement & 8-channel priority arbitration
         for b in self.bots:
@@ -2730,6 +2909,13 @@ class UrbanEscapeSim:
                                 op.hp = max(0.0, op.hp)
                                 if op.hp <= 0.0:
                                     op.alive = False
+                                    self.events_log.append({
+                                        "t": round(self.time_s, 2), "type": "player_killed",
+                                        "killer_id": b.id, "weapon": b.weapon_id, "hs": bool(is_hs),
+                                        "kx": round(b.x, 1), "ky": round(b.y, 1), "kz": round(b.eye_z, 1),
+                                        "x": round(op.x, 1), "y": round(op.y, 1),
+                                        "z": round(op.z + (60.0 if op.is_crouching else 90.0), 1),
+                                    })
                                 if prev_arm > 0.0 and op.armor <= 0.0 and self.armor_broken_t is None:
                                     self.armor_broken_t = self.time_s
                                 self.total_dmg_to_op += hd
@@ -2745,7 +2931,7 @@ class UrbanEscapeSim:
                                     "x2": round(op.x, 1), "y2": round(op.y, 1), "z2": round(op.z + (152.0 if is_hs else 110.0), 1),
                                 })
                                 self._emit_event({
-                                    "type": "bot_hit_player", "bot_id": b.id, "role": b.role,
+                                    "type": "bot_hit_player", "bot_id": b.id, "name": b.name or b.id, "role": b.role,
                                     "weapon": b.weapon_id, "zone_id": self.geom.zone_at(op.x, op.y, op.z),
                                     "distance_cm": round(d3, 1), "source": "bullet",
                                 }, def_vm, att_vm, True, False)
@@ -2809,13 +2995,13 @@ class UrbanEscapeSim:
         self.att_contacts.pop(tb.id, None)
         bz = self.geom.zone_at(tb.x, tb.y, tb.z)
         if tb.defuse_terminal_id:
-            self._emit_event({"type": "defuse_interrupted", "door_id": tb.defuse_terminal_id, "bot_id": tb.id, "reason": "bot_down"}, def_vm, att_vm, True, False)
+            self._emit_event({"type": "defuse_interrupted", "door_id": tb.defuse_terminal_id, "bot_id": tb.id, "name": tb.name or tb.id, "role": tb.role, "reason": "bot_down"}, def_vm, att_vm, True, False)
             tb.defuse_terminal_id = ""
             tb.defuse_progress_s = 0.0
             if self.defuser_bot_id == tb.id:
                 self.defuser_bot_id = ""
         self._emit_event({
-            "type": "enemy_killed", "bot_id": tb.id, "role": tb.role, "zone_id": bz,
+            "type": "enemy_killed", "bot_id": tb.id, "name": tb.name or tb.id, "role": tb.role, "is_king": tb.is_king, "zone_id": bz,
             "cause": tb.death_cause,
             "weapon": self.op.weapon_id if tb.death_cause == "bullet" else tb.death_cause,
             "x": round(tb.x, 1), "y": round(tb.y, 1), "z": round(tb.z + (60.0 if tb.crouch else 90.0), 1),
@@ -2843,7 +3029,7 @@ class UrbanEscapeSim:
         )
         self.active_extraction_id = farthest["id"]
         ev_kd = {
-            "type": "commander_down", "bot_id": king.id, "role": king.role,
+            "type": "commander_down", "bot_id": king.id, "name": king.name or king.id, "role": king.role,
             "zone_id": self.geom.zone_at(king.x, king.y, king.z),
             "alive_remaining": sum(1 for b in self.bots if b.alive),
             "exit_id": self.active_extraction_id, "active_exit_id": self.active_extraction_id,
@@ -2926,21 +3112,38 @@ class UrbanEscapeSim:
                         self.extraction_time_remaining_s = max(self.extraction_time_remaining_s, 35.0)
                     else:
                         self.round_time_remaining_s = max(self.round_time_remaining_s, 35.0)
-                    if not self.promotion_active:
-                        self.promotion_active = True
+                    if self.promotion_count < 2:
                         proto = op.cmd.promotion_choice
+                        if proto == "sonar" and "sonar" in self.active_protocols:
+                            proto = "assault"
+                        self.promotion_active = True
+                        self.promotion_count += 1
+                        if proto not in self.active_protocols:
+                            self.active_protocols.append(proto)
+                        slug = proto
                         if proto == "assault":
+                            b_repeat = self.assault_pick_count >= 1
+                            self.assault_pick_count += 1
                             op.assault_active = True
-                            op.hp = min(op.max_hp, op.hp + OBJECTIVES["assault_heal_hp"])
+                            op.hp = min(op.max_hp, op.hp + (25.0 if b_repeat else OBJECTIVES["assault_heal_hp"]))
                             op.armor = 100.0
-                            op.gadgets["c2"] = min(3, op.gadgets["c2"] + 1)
+                            if not b_repeat:
+                                op.gadgets["c2"] = min(3, op.gadgets["c2"] + 1)
                             op.grenades["flash"] = min(2, op.grenades["flash"] + 1)
+                            slug = "assault_refill" if b_repeat else "assault"
                         elif proto == "sonar":
                             op.echolocation_active = True
                         elif proto == "override":
-                            op.override_locks_remaining = OBJECTIVES["override_max_locks"]
-                            op.breach_credit += 450
-                        self._emit_event({"type": "system_promotion_triggered", "door_id": t.id, "zone_id": t.zone, "protocol": proto}, def_vm, att_vm, True, True)
+                            b_repeat = self.override_pick_count >= 1
+                            self.override_pick_count += 1
+                            if not b_repeat:
+                                op.override_locks_remaining = OBJECTIVES["override_max_locks"]
+                                op.breach_credit += 450
+                            else:
+                                op.override_locks_remaining += 2
+                                op.breach_credit += 300
+                                slug = "override_repeat"
+                        self._emit_event({"type": "system_promotion_triggered", "door_id": t.id, "zone_id": t.zone, "protocol": slug}, def_vm, att_vm, True, True)
 
         # Bot defusing (requires 3D LOS so disarming cannot happen through walls or wedged/locked doors!)
         if self.defuser_bot_id and self.defuser_bot_id in self.bots_by_id:
@@ -2994,11 +3197,18 @@ class UrbanEscapeSim:
         return None
 
     def _record_replay_frame(self) -> None:
+        w_mag = WEAPONS[self.op.weapon_id].mag_size if self.op.weapon_id in WEAPONS else 30
+        defuse_p = max(
+            (b.defuse_progress_s / max(0.1, OBJECTIVES["terminal_disarm_s"]) for b in self.bots if b.alive and b.defuse_progress_s > 0.0),
+            default=0.0,
+        )
         self.replay_frames.append({
             "t": round(self.time_s, 2),
             "phase": self.phase,
             "rt": round(self.extraction_time_remaining_s if self.extraction_active else self.round_time_remaining_s, 1),
+            "tp": bool(self.timer_paused),
             "ext_id": self.active_extraction_id,
+            "defuse_p": round(defuse_p, 2),
             "debt": round(self.exp_budget.accumulated_dmg, 1),
             "rate": round(self.exp_budget.current_rate_dps, 1),
             "op": {
@@ -3007,10 +3217,19 @@ class UrbanEscapeSim:
                 "pitch": round(clamp(self.op.pitch + self.op.recoil_pitch_deg, -75.0, 75.0), 2),
                 "hp": round(self.op.hp, 1), "max_hp": self.op.max_hp,
                 "arm": round(self.op.armor, 0), "alive": self.op.alive, "crouch": self.op.is_crouching,
+                "sprint": bool(self.op.is_sprinting_now),
                 "ads": self.op.ads_alpha > 0.5, "w": self.op.weapon_id,
-                "ammo": self.op.ammo_in_mag, "res": self.op.reserve_ammo,
+                "ammo": self.op.ammo_in_mag, "res": self.op.reserve_ammo, "mag": w_mag,
+                "reload": self.op.reload_remaining_s > 0.0,
+                "fg": int(self.op.grenades.get("frag", 0)),
+                "fl": int(self.op.grenades.get("flash", 0)),
+                "sm": int(self.op.grenades.get("smoke", 0)),
+                "c2": int(self.op.gadgets.get("c2", 0)),
                 "blind": round(self.op.blind_remaining_s, 2),
                 "shoot": any(tr["by"] == "op" for tr in self.tracers_frame),
+                "plant_p": round(self.op.plant_progress_s / max(0.1, OBJECTIVES["terminal_plant_s"]), 2),
+                "plant_tid": self.op.plant_terminal_id if self.op.plant_progress_s > 0.0 else "",
+                "ext_p": round(self.op.extract_progress_s / max(0.1, OBJECTIVES["extraction_hold_s"]), 2),
                 "ch": round(max(self.op.extract_progress_s / OBJECTIVES["extraction_hold_s"], self.op.plant_progress_s / OBJECTIVES["terminal_plant_s"]), 2),
             },
             "bots": [
@@ -3177,7 +3396,8 @@ class UrbanEscapeSim:
             "lua_logs_att": self.lua_logs_att,
             "bot_stats": [
                 {
-                    "id": b.id, "role": b.role, "is_king": b.is_king, "weapon": b.weapon_id,
+                    "id": b.id, "name": b.name or b.id, "role": b.role, "is_king": b.is_king, "weapon": b.weapon_id,
+                    "grenades": b.grenades, "grenade_type": (b.grenade_type if b.grenades > 0 else ""),
                     "alive": b.alive, "hp": round(b.hp, 1), "dmg_dealt": round(b.dmg_dealt, 1),
                     "bullet_dmg_dealt": round(b.bullet_dmg_dealt, 1), "frag_dmg_dealt": round(b.frag_dmg_dealt, 1),
                     "hits_landed": b.hits_landed, "death_t": round(b.death_t, 2), "death_cause": b.death_cause,

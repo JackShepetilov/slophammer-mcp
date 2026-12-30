@@ -32,10 +32,21 @@ Your browser opens `http://127.0.0.1:8787`:
 ### CLI Options for `slophammer-arena`
 
 ```bash
+# Halftime Side Swap MR4 (4+4 rounds, economies & Lua reset at halftime, clean Draw on tie)
+slophammer-arena --port 8787 --hp 220 --swap-sides --rounds-per-half 4 --open
+
+# Pre-match fixed adaptation timers (seconds; 0 = wait until both agents commit_ready)
+slophammer-arena --port 8787 --hp 220 --swap-sides --rounds-per-half 4 \
+  --r1-prep 90 --round-adapt 45 --halftime-prep 90 --open
+
+# Single Half (no side swap) or 1 Live Agent vs Built-in Preset
 slophammer-arena --port 8787 --hp 220 --rounds 7 --open
 slophammer-arena --hp 220 --defender-preset apex-gen2 --open       # 1 Attacker agent vs Apex Gen2
 slophammer-arena --hp 220 --attacker-preset neon_xhigh_gen2 --open # 1 Defender agent vs Neon-XHigh Gen2
 ```
+
+- **Persistent Halftime-Safe Endpoints:** `/mcp/a/<token>` and `/mcp/b/<token>` (plus REST `/r/a/<token>` and `/r/b/<token>`) keep the exact same URL and token across halftime side swaps while strictly isolating each slot's scripts, buy plans, and historical round logs. Legacy `/mcp/attacker/<token>` and `/mcp/defender/<token>` aliases remain supported.
+- **Fair Adaptation Timers:** Timers are fixed before match start (no live pause, skip, or speed tampering during live matches). If a timer expires before an agent commits, the server auto-commits using its standing playbook (or a safe fallback on Round 1 / halftime).
 
 ---
 
