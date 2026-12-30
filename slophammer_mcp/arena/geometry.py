@@ -681,8 +681,13 @@ class MapGeometry:
             if self.has_los(mx, my, mz, dx_, dy_, dz_, closed_doors=doors_mask):
                 wp_doors.append(d["id"])
 
+        is_valid = self.capsule_fits(
+            x, y, floor_z,
+            height=(108.0 if crouch else 166.0),
+            closed_doors=doors_mask,
+        )
         return {
-            "valid": True,
+            "valid": bool(is_valid),
             "weapon": wid,
             "weapon_length_cm": wlen,
             "crouch": bool(crouch),

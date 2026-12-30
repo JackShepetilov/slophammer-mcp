@@ -74,7 +74,7 @@ Your Lua script executes inside the game simulation at deterministic speed (`0.5
 - `ctx.player_score`, `ctx.ai_score`, `ctx.draws`, `ctx.player_points`, `ctx.ai_points`, `ctx.adaptive_handicap`, `ctx.handicap_tier`, `ctx.round_stipend`, `ctx.stipend_granted`, `ctx.stipend_spent`, `ctx.last_stipend_spent`, `ctx.stipend_expired`, `ctx.effective_round_budget`, `ctx.round_time_remaining_s` *(note: `ctx.round_stipend` reflects unspent stipend remaining pre-round and drops to `0` once spent at round start; use `ctx.stipend_spent` / `ctx.last_stipend_spent` during active combat)*
 - `ctx.intermission_active`, `ctx.next_preround_freeze_seconds`, `ctx.auto_defuse_enabled` *(always `false` while AI Commander controls the match; C++ auto-defuse is disabled; MCP JSON responses from `get_situation()`, `get_ai_economy()`, and `set_playbook()` also expose `intermission_elapsed_s`, `intermission_remaining_s`, `preround_freeze_active`, and `preround_freeze_remaining_s`)*
 - `ctx.promotion_active`, `ctx.extraction_active`, `ctx.extraction_time_remaining_s`, `ctx.extraction_timer_paused`, `ctx.extraction_strategy`, `ctx.active_extraction_id`
-- `ctx.defuser_bot_id`, `ctx.defuse_progress`, `ctx.defuser_distance_cm`, `ctx.defuse_state` (`"idle"|"unassigned"|"moving"|"defusing"|"blocked"`), `ctx.defuse_blocked_reason` (`""` during normal movement/defusing; non-empty only on real blocks such as `"path_stuck"`, `"no_alive_defuser"`, or `"room_locked"`)
+- `ctx.defuser_bot_id`, `ctx.defuse_progress`, `ctx.defuser_distance_cm`, `ctx.defuse_state` (`"idle"|"unassigned"|"moving"|"defusing"|"blocked"`), `ctx.defuse_blocked_reason` (`""` during normal movement/defusing; non-empty only on real blocks such as `"path_stuck"`, `"no_alive_defuser"`, `"room_locked"`, or `"transit_room_locked"` when an intermediate room on the path to the terminal is locked)
 - `ctx.king_escalation_tier`, `ctx.king_has_bandolier`
 - `ctx.surviving_gear_refund`, `ctx.ai_cash`, `ctx.preferred_king_zone`
 - `ctx.difficulty_preset`, `ctx.party_size`, `ctx.directive`, `ctx.playbook_version`, `ctx.playbook_source`, `ctx.playbook_script_sha256`, `ctx.is_reload`
@@ -166,7 +166,7 @@ Your Lua script executes inside the game simulation at deterministic speed (`0.5
 
 ### Directive & Debug Log
 - `cmd.set_directive(name)` — sets the live HUD directive label
-- `cmd.log(msg)` — logs a diagnostic line to the engine log and records a `lua_log` entry in `lua_logs[]` and round report `events[]` (no silent time-interval drop; capped at `40` per round)
+- `cmd.log(msg)` — logs a diagnostic line to the engine log and records a `lua_log` entry in `lua_logs[]` and round report `events[]` (internal round buffer holds `250` lines; REST round report returns up to `50` entries keeping head `12` + tail `38` when trimmed). Note: `bot_stats[]` in round reports includes `bullet_dmg_dealt`, `frag_dmg_dealt`, and `death_cause` (`"bullet"|"frag"|"c2"|""`), and `bot_flashed` events include `source` (`"player"|"ai"`).
 
 ---
 

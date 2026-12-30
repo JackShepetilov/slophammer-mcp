@@ -154,6 +154,8 @@ class BotState:
     hs_dmg_taken: float = 0.0
     armor_absorbed_dmg: float = 0.0
     death_t: float = -1.0
+    death_cause: str = ""
+    last_exposure_lost_t: float = -10.0
 
     @property
     def eye_z(self) -> float:
@@ -380,6 +382,7 @@ class UrbanEscapeSim:
         self.funnel_locked_doors: list[str] = []
         self.fortress_switch_cd_rem = 0.0
         self.fortress_credit_granted = False
+        self.timer_paused = False
 
         # World objects
         self.doors: dict[str, DoorState] = {}
@@ -1113,24 +1116,9 @@ class UrbanEscapeSim:
             self.directive = str(name or "")[:64]
             return True
 
-        def reload_weapon() -> tuple[bool, str]:
-            if not self.op.alive:
-                return False, "dead"
-            if self.op.reload_remaining_s > 0.0:
-                return False, "already_reloading"
-            w = WEAPONS[self.op.weapon_id]
-            if self.op.ammo_in_mag >= w.mag_size:
-                return False, "mag_full"
-            if self.op.reserve_ammo <= 0:
-                return False, "no_reserve_ammo"
-            reload_mult = 0.75 if self.op.assault_active else 1.0
-            self.op.reload_remaining_s = w.reload_s * reload_mult
-            self._emit_sound(True, "movement_heard", "reload", self.op.x, self.op.y, self.op.z, 1350.0)
-            return True, "ok"
-
         def log_msg(msg: Any) -> bool:
             if len(self.lua_logs_def) < 250:
-                self.lua_logs_def.append(f"[{self.time_s:5.1f}s] {msg}")
+                self.lua_logs_def.append(f"[{round(self.time_s, 1):5.1f}s] {msg}")
             return True
 
         def raycast_cmd(x1: Any, y1: Any, z1: Any, x2: Any, y2: Any, z2: Any) -> Any:
@@ -1441,11 +1429,12 @@ class UrbanEscapeSim:
                 return False, "invalid_terminal"
             if t.status != "idle":
                 return False, f"status_{t.status}"
+            already_planting = (self.op.plant_terminal_id == t.id and self.op.plant_progress_s > 0.0)
             self.op.cmd.want_plant_terminal = t.id
             if not self._has_terminal_access(self.op.x, self.op.y, self.op.z, self.op.eye_z, t, OBJECTIVES["terminal_interact_cm"], self._closed_doors()):
                 move_to(t.x, t.y, t.z, self.op.cmd.stance)
                 self.op.cmd.want_plant_terminal = t.id
-            return True, "ok"
+            return True, ("planting" if already_planting else "ok")
 
         def extract() -> bool:
             if not self.extraction_active or not self.active_extraction_id:
@@ -1505,9 +1494,19 @@ class UrbanEscapeSim:
             self._emit_sound(True, "movement_heard", "reload", self.op.x, self.op.y, self.op.z, 1350.0)
             return True, "ok"
 
+        def can_throw_grenade(gtype: Any, x: Any, y: Any, z: Any) -> tuple[bool, str]:
+            if not self.op.alive:
+                return False, "dead"
+            gt = str(gtype or "frag").lower()
+            plan = plan_grenade_throw(
+                self.geom, (self.op.x, self.op.y, self.op.z), (float(x), float(y), float(z)),
+                gt, self._closed_doors(), [],
+            )
+            return plan.ok, plan.reason
+
         def log_msg(msg: Any) -> bool:
             if len(self.lua_logs_att) < 250:
-                self.lua_logs_att.append(f"[{self.time_s:5.1f}s] {msg}")
+                self.lua_logs_att.append(f"[{round(self.time_s, 1):5.1f}s] {msg}")
             return True
 
         return {
@@ -1523,6 +1522,7 @@ class UrbanEscapeSim:
             "set_fire_mode": set_fire_mode,
             "set_target_policy": set_target_policy,
             "reload": reload_weapon,
+            "can_throw_grenade": can_throw_grenade,
             "throw_grenade": throw_grenade,
             "throw_flash": lambda x, y, z: throw_grenade("flash", x, y, z),
             "throw_smoke": lambda x, y, z: throw_grenade("smoke", x, y, z),
@@ -1565,7 +1565,13 @@ class UrbanEscapeSim:
                     )
                     if not full_p and defuser_dist > OBJECTIVES["terminal_disarm_cm"]:
                         defuse_state = "blocked"
-                        defuse_blocked_reason = "room_locked"
+                        t_room = self.geom.room_at(t.x, t.y, t.z)
+                        rm_obj = self.geom.room_by_id.get(t_room, {}) if t_room else {}
+                        t_doors = [self.doors[did] for did in rm_obj.get("doors", []) if did in self.doors]
+                        if t_doors and all(d.blocks_nav for d in t_doors):
+                            defuse_blocked_reason = "room_locked"
+                        else:
+                            defuse_blocked_reason = "transit_room_locked"
                     elif not db.path and defuser_dist > OBJECTIVES["terminal_disarm_cm"]:
                         defuse_state = "blocked"
                         defuse_blocked_reason = "path_stuck"
@@ -1711,6 +1717,7 @@ class UrbanEscapeSim:
             "promotion_active": self.promotion_active,
             "extraction_active": self.extraction_active,
             "extraction_time_remaining_s": round(self.extraction_time_remaining_s, 2),
+            "extraction_timer_paused": bool(self.extraction_active and self.timer_paused),
             "extraction_strategy": self.extraction_strategy,
             "active_extraction_id": self.active_extraction_id,
             "defuser_bot_id": self.defuser_bot_id,
@@ -1777,6 +1784,7 @@ class UrbanEscapeSim:
                 "windup_remaining_s": round(self.lock_windup_rem, 2),
                 "overheat_remaining_s": round(self.lock_overheat_rem, 2),
                 "cooldown_remaining_s": round(self.lock_circuit_cd_rem, 2),
+                "timer_paused": bool(self.timer_paused),
             },
             "ai_fortress": {
                 "active": self.fortress_active,
@@ -2009,7 +2017,7 @@ class UrbanEscapeSim:
                                 b.hp -= OBJECTIVES["door_c2_dmg"]
                                 b.stun_remaining_s = max(b.stun_remaining_s, 1.8)
                                 if b.hp <= 0.0:
-                                    self._on_bot_killed(b, def_vm, att_vm)
+                                    self._on_bot_killed(b, def_vm, att_vm, cause="c2")
                     self._emit_event({"type": "tactical_door_changed", "door_id": d.id, "room_id": d.room, "old_state": "breach_armed", "new_state": "breached"}, def_vm, att_vm, True, False)
                     self._emit_event({"type": "tactical_door_breached", "door_id": d.id, "room_id": d.room}, def_vm, att_vm, True, True)
 
@@ -2111,7 +2119,7 @@ class UrbanEscapeSim:
                         b.hp_dmg_taken += hd
                         b.stun_remaining_s = max(b.stun_remaining_s, stun)
                         if b.hp <= 0.0:
-                            self._on_bot_killed(b, def_vm, att_vm)
+                            self._on_bot_killed(b, def_vm, att_vm, cause="frag")
             elif g.gtype == "flash":
                 self._emit_sound(g.by_player, "explosion", "flash", dx, dy, dz, 2400.0)
                 if self.op.alive:
@@ -2129,7 +2137,12 @@ class UrbanEscapeSim:
                         if b.defuse_terminal_id:
                             b.defuse_progress_s = 0.0
                             self._emit_event({"type": "defuse_interrupted", "door_id": b.defuse_terminal_id, "bot_id": b.id, "reason": "flashed"}, def_vm, att_vm, True, False)
-                        self._emit_event({"type": "bot_flashed", "bot_id": b.id, "role": b.role, "blind_s": round(bs, 2), "concuss_s": round(cs, 2), "attenuation": round(att, 2), "blinded": bs > 0.2, "concussed": cs > 0.2, "zone_id": self.geom.zone_at(b.x, b.y, b.z)}, def_vm, att_vm, True, False)
+                        self._emit_event({
+                            "type": "bot_flashed", "bot_id": b.id, "role": b.role,
+                            "source": "player" if g.by_player else "ai",
+                            "blind_s": round(bs, 2), "concuss_s": round(cs, 2), "attenuation": round(att, 2),
+                            "blinded": bs > 0.2, "concussed": cs > 0.2, "zone_id": self.geom.zone_at(b.x, b.y, b.z),
+                        }, def_vm, att_vm, True, False)
 
         self.active_grenades = still_flying
 
@@ -2500,6 +2513,7 @@ class UrbanEscapeSim:
             ang_bot_to_op = abs(angle_diff_deg(b.yaw, yaw_between(b.x, b.y, op.x, op.y)))
             if b.blind_remaining_s > 0.25 or ang_bot_to_op > MOVEMENT["bot_fov_half_deg"]:
                 if was_seeing:
+                    b.last_exposure_lost_t = self.time_s
                     self._emit_event({
                         "type": "player_exposure", "phase": "end", "bot_id": b.id, "role": b.role,
                         "zone_id": self.geom.zone_at(op.x, op.y, op.z), "bot_zone_id": self.geom.zone_at(b.x, b.y, b.z),
@@ -2517,6 +2531,7 @@ class UrbanEscapeSim:
             )
             if vc == 0:
                 if was_seeing:
+                    b.last_exposure_lost_t = self.time_s
                     self._emit_event({
                         "type": "player_exposure", "phase": "end", "bot_id": b.id, "role": b.role,
                         "zone_id": self.geom.zone_at(op.x, op.y, op.z), "bot_zone_id": self.geom.zone_at(b.x, b.y, b.z),
@@ -2566,10 +2581,11 @@ class UrbanEscapeSim:
 
             b.last_alert_t = self.time_s
             b.in_view_time_s += dt
-            if (not was_seeing) or (self.time_s - b.last_exposure_ev_t >= 0.50):
+            fresh_start = (not was_seeing) and (self.time_s - b.last_exposure_lost_t >= 0.20)
+            if fresh_start or (self.time_s - b.last_exposure_ev_t >= 0.50):
                 b.last_exposure_ev_t = self.time_s
                 self._emit_event({
-                    "type": "player_exposure", "phase": "start" if not was_seeing else "update",
+                    "type": "player_exposure", "phase": "start" if fresh_start else "update",
                     "bot_id": b.id, "role": b.role,
                     "zone_id": oz, "bot_zone_id": self.geom.zone_at(b.x, b.y, b.z),
                     "visible_fraction": round(vc / max(1, tot_s), 2), "exposure_profile": prof,
@@ -2732,9 +2748,9 @@ class UrbanEscapeSim:
                             self.op_hs += 1
                     if se["killed"]:
                         tb = self.bots_by_id[se["target_id"]]
-                        self._on_bot_killed(tb, def_vm, att_vm)
+                        self._on_bot_killed(tb, def_vm, att_vm, cause="bullet")
 
-    def _on_bot_killed(self, tb: BotState, def_vm: SandboxedLuaVM | None, att_vm: SandboxedLuaVM | None) -> None:
+    def _on_bot_killed(self, tb: BotState, def_vm: SandboxedLuaVM | None, att_vm: SandboxedLuaVM | None, cause: str = "bullet") -> None:
         """Unified death handler (bullet, frag, C2): clears stale visibility BEFORE emitting events."""
         tb.alive = False
         tb.hp = 0.0
@@ -2742,6 +2758,8 @@ class UrbanEscapeSim:
         tb.is_shooting = False
         if tb.death_t < 0.0:
             tb.death_t = self.time_s
+        if not tb.death_cause:
+            tb.death_cause = cause
         self.att_contacts.pop(tb.id, None)
         bz = self.geom.zone_at(tb.x, tb.y, tb.z)
         if tb.defuse_terminal_id:
@@ -2750,7 +2768,7 @@ class UrbanEscapeSim:
             tb.defuse_progress_s = 0.0
             if self.defuser_bot_id == tb.id:
                 self.defuser_bot_id = ""
-        self._emit_event({"type": "enemy_killed", "bot_id": tb.id, "role": tb.role, "zone_id": bz}, def_vm, att_vm, True, True)
+        self._emit_event({"type": "enemy_killed", "bot_id": tb.id, "role": tb.role, "zone_id": bz, "cause": tb.death_cause}, def_vm, att_vm, True, True)
         alive_rem = sum(1 for b in self.bots if b.alive)
         if tb.is_king and alive_rem > 0 and not self.extraction_active:
             self._trigger_extraction(tb, def_vm, att_vm)
@@ -2910,6 +2928,7 @@ class UrbanEscapeSim:
             rm = self.geom.room_by_id.get(self.locked_room, {})
             d_objs = [self.doors[did] for did in rm.get("doors", []) if did in self.doors]
             trapped_in_lock = bool(d_objs) and all(d.state in ("locked", "wedged") for d in d_objs)
+        self.timer_paused = bool(trapped_in_lock or (not self.extraction_active and any_unpaused_hack))
         if self.extraction_active:
             if not trapped_in_lock:
                 self.extraction_time_remaining_s -= dt
@@ -3009,8 +3028,10 @@ class UrbanEscapeSim:
         if ok_d:
             def_vm.call_hook("on_match_start", self._build_defender_ctx())
         if ok_a:
-            att_vm.call_hook("on_match_start", self._build_attacker_ctx())
-            att_vm.call_hook("on_round_start", self._build_attacker_ctx())
+            if att_vm.has_hook("on_match_start"):
+                att_vm.call_hook("on_match_start", self._build_attacker_ctx())
+            elif att_vm.has_hook("on_round_start"):
+                att_vm.call_hook("on_round_start", self._build_attacker_ctx())
 
         next_lua_t = 0.0
         next_rep_t = 0.0
@@ -3104,7 +3125,7 @@ class UrbanEscapeSim:
                     "id": b.id, "role": b.role, "is_king": b.is_king, "weapon": b.weapon_id,
                     "alive": b.alive, "hp": round(b.hp, 1), "dmg_dealt": round(b.dmg_dealt, 1),
                     "bullet_dmg_dealt": round(b.bullet_dmg_dealt, 1), "frag_dmg_dealt": round(b.frag_dmg_dealt, 1),
-                    "hits_landed": b.hits_landed, "death_t": round(b.death_t, 2),
+                    "hits_landed": b.hits_landed, "death_t": round(b.death_t, 2), "death_cause": b.death_cause,
                 }
                 for b in self.bots
             ],

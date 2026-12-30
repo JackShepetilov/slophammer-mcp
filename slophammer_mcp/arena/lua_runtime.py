@@ -139,12 +139,12 @@ return {
     local count = 0
     state.set_tripped(false)
     _debug.sethook(function()
-      count = count + 100
+      count = count + 50
       if count > limit then
         state.set_tripped(true)
         _error("INSTRUCTION_BUDGET_EXCEEDED>" .. _tostring(limit))
       end
-    end, "", 100)
+    end, "", 50)
     local ok, res = _pcall(fn)
     _debug.sethook()
     if state.is_tripped() or not ok then
@@ -161,12 +161,12 @@ return {
     local count = 0
     state.set_tripped(false)
     _debug.sethook(function()
-      count = count + 100
+      count = count + 50
       if count > limit then
         state.set_tripped(true)
         _error("INSTRUCTION_BUDGET_EXCEEDED>" .. _tostring(limit))
       end
-    end, "", 100)
+    end, "", 50)
     local ok, res
     if arg2 ~= nil then
       ok, res = _pcall(fn, arg1, arg2)
@@ -178,6 +178,10 @@ return {
       return false, _tostring(res), count, true
     end
     return true, nil, count, true
+  end,
+
+  has_hook = function(state, hook_name)
+    return _type(state.env[hook_name]) == "function"
   end,
 
   make_readonly_list = function(tbl)
@@ -279,6 +283,11 @@ class SandboxedLuaVM:
                 return False, str(err)
         return True, ""
 
+    def has_hook(self, hook_name: str) -> bool:
+        if not self.loaded:
+            return False
+        return bool(self._bridge.has_hook(self.env, hook_name))
+
     def stats_dict(self) -> dict[str, Any]:
         return {
             k: {
@@ -288,4 +297,5 @@ class SandboxedLuaVM:
                 "last_error": v.last_error,
             }
             for k, v in self.stats.items()
+            if not (k == "on_round_start" and v.calls == 0)
         }
