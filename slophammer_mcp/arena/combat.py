@@ -377,7 +377,8 @@ def plan_grenade_throw(
             # Check self-blast / ally-blast safety for frag
             if gtype == "frag":
                 d_self = math.sqrt((det[0] - px) ** 2 + (det[1] - py) ** 2 + (det[2] - (pz + 90.0)) ** 2)
-                if d_self < 420.0 and geom.has_los(det[0], det[1], det[2] + 15.0, px, py, pz + 120.0, closed_doors=closed_doors):
+                self_safe_r = 560.0 if gtype == "frag" else 420.0
+                if d_self < self_safe_r and geom.has_los(det[0], det[1], det[2] + 15.0, px, py, pz + 120.0, closed_doors=closed_doors):
                     # Only report self_too_close when the intended target is genuinely close (<=650cm);
                     # a long-range throw (>650cm) bouncing off a wall back to the thrower is trajectory_blocked!
                     best_blocked = "self_too_close" if d3 <= 650.0 else "trajectory_blocked"

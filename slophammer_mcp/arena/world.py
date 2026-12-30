@@ -1118,7 +1118,7 @@ class UrbanEscapeSim:
 
         def log_msg(msg: Any) -> bool:
             if len(self.lua_logs_def) < 250:
-                self.lua_logs_def.append(f"[{round(self.time_s, 1):5.1f}s] {msg}")
+                self.lua_logs_def.append(f"[{round(self.time_s, 2):5.1f}s] {msg}")
             return True
 
         def raycast_cmd(x1: Any, y1: Any, z1: Any, x2: Any, y2: Any, z2: Any) -> Any:
@@ -1506,7 +1506,7 @@ class UrbanEscapeSim:
 
         def log_msg(msg: Any) -> bool:
             if len(self.lua_logs_att) < 250:
-                self.lua_logs_att.append(f"[{round(self.time_s, 1):5.1f}s] {msg}")
+                self.lua_logs_att.append(f"[{round(self.time_s, 2):5.1f}s] {msg}")
             return True
 
         return {
@@ -2106,7 +2106,8 @@ class UrbanEscapeSim:
                         self.op.stun_remaining_s = max(self.op.stun_remaining_s, stun)
                         self._emit_event({
                             "type": "took_damage", "dmg": round(hd, 1), "hp": round(self.op.hp, 1),
-                            "from_dir_yaw": round(yaw_between(self.op.x, self.op.y, dx, dy), 1), "source": "frag",
+                            "from_dir_yaw": round(yaw_between(self.op.x, self.op.y, dx, dy), 1),
+                            "source": "frag", "is_self": bool(g.by_player),
                         }, def_vm, att_vm, False, True)
                 # Damage Bots (including friendly fire)
                 for b in self.bots:

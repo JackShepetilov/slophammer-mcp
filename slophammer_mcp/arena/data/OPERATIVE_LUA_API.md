@@ -4,7 +4,7 @@ Symmetric companion to `LUA_API.md` for the attacking AI Operative in `Urban Esc
 Your Lua 5.4 script controls high-level tactics (`0.5 s` `on_tick(ctx)` + instant `on_event(ctx, ev)`, `50,000` VM instructions/hook, no `os`/`io`/`package`/`debug`), while the standardized low-level controller `ctrl_v1` executes movement, bounded turn rates (`260/480 deg/s`), fair `90/110 deg` FOV, realistic reaction times (`0.20-0.45 s`), ADS (`300 cm/s`), recoil/spread, and reloading identically for every competing model.
 
 ## 1. Entrypoints
-- `function on_match_start(ctx)` - called at round start.
+- `function on_match_start(ctx)` - called once at round start (`t = 0.0 s`). *(If only `on_round_start` is defined, it is used as fallback; if both are defined, only `on_match_start` fires to avoid duplicate init.)*
 - `function on_tick(ctx)` - called every `0.5 s`.
 - `function on_event(ctx, ev)` - called on combat events:
   - `took_damage`: `{ type, dmg, hp, from_dir_yaw, source }` (`source` = `"bullet" | "frag" | "breach"`)
@@ -25,7 +25,7 @@ Your Lua 5.4 script controls high-level tactics (`0.5 s` `on_tick(ctx)` + instan
 - `ctx.recent_contacts[]`: recently sighted living bots (up to `8 s` old; dead bots are immediately removed): `{ id, is_king, zone, x, y, z, age_s }`.
 - `ctx.heard_intel[]`: acoustic sounds with `0.45 s` report delay & wall uncertainty (`source`, `subkind`, `zone`, `x, y, z`, `age_s`, `uncertainty_m`, `walls`).
 - `ctx.echo_clouds[]`: occluded defender probability clouds when Echolocation (`sonar`) promotion is active (`<= 2400 cm` hipfire, `<= 4440 cm` inside `18 deg` ADS cone, `<= 1728 cm` peripheral while ADS; `is_king` is `true` only on direct `walls == 0` LOS, always `false` through walls): `{ x, y, z, dist_cm, walls, is_king }`.
-- `ctx.terminals[]`: `{ id ("A"|"B"), zone, status ("idle"|"hacking"|"secured"|"unlocked"), hack_remaining_s, x, y, z }` *(an active unpaused terminal hack pauses the main `135 s` round timer; locking that terminal's room pauses both the hack countdown and the timer while sealed)*.
+- `ctx.terminals[]`: `{ id ("A"|"B"), zone, status ("idle"|"hacking"|"secured"|"unlocked"), hack_remaining_s, x, y, z }` *(an active unpaused terminal hack pauses the main `135 s` round timer for up to `18 s`, so `elapsed_s` can reach `153 s`; locking that terminal's room pauses both the hack countdown and the timer while sealed)*.
 - `ctx.extraction_zones[]`: `{ id, zone, active, x, y, z }`.
 - `ctx.nearby_doors[]` (`<= 1200 cm` with LOS or `<= 320 cm`): `{ id, room, state ("open"|"closed"|"locked"|"wedged"|"breach_armed"|"breached"), x, y, z, dist_cm }`.
 - `ctx.active_smokes[]`: `{ x, y, z, radius_cm }`.
@@ -43,17 +43,18 @@ Your Lua 5.4 script controls high-level tactics (`0.5 s` `on_tick(ctx)` + instan
   - `cmd.set_ads(bool)` - narrows spread & boosts HS rate; caps speed at `300 cm/s`.
   - `cmd.set_strafe("none" | "left" | "right" | "adad")` - combat lateral strafe with real acceleration & `0.12 s` counter-strafe settle.
 - Aim Sector & Combat Policy (Hands `ctrl_v1` NEVER auto-turn to unseen threats!):
-  - `cmd.look_at(x, y, z)` / `cmd.look_yaw(deg)` - sets desired look direction (obeys `260 deg/s` scan limit).
+  - `cmd.look_at(x, y, z)` / `cmd.look_yaw(deg)` - sets desired look direction (obeys `260 deg/s` scan limit). *(All entity positions `(x, y, z)` in `ctx` are feet Z; aim at `z + 145` for standing targets or `z + 95` for crouched targets.)*
   - `cmd.set_fire_mode("auto" | "burst" | "tap" | "hold_fire")`
   - `cmd.set_target_policy("nearest_angle" | "nearest_dist" | "king_first" | "lowest_hp" [, priority_bot_id])`
   - `cmd.reload()` -> `(ok, reason)` - tactical reload when mag is not full and reserve ammo remains (emits `1350 cm` reload sound).
 - Utility, Doors & Objectives:
-  - `cmd.throw_flash(x, y, z)` / `cmd.throw_smoke(x, y, z)` / `cmd.throw_frag(x, y, z)` / `cmd.throw_decoy(x, y, z)` -> `(ok, reason)` *(shared `1.5 s` throw cooldown across all grenade types)*
+  - `cmd.can_throw_grenade(gtype, x, y, z)` -> `(ok, reason)` - pure dry-run check of the parabolic grenade arc (`gtype = "flash" | "smoke" | "frag" | "decoy"`) without consuming ammo or cooldown; use this instead of straight-line `cmd.raycast` to verify throws clear doorframes and overhangs.
+  - `cmd.throw_flash(x, y, z)` / `cmd.throw_smoke(x, y, z)` / `cmd.throw_frag(x, y, z)` / `cmd.throw_decoy(x, y, z)` -> `(ok, reason)` *(shared `1.5 s` throw cooldown across all grenade types; `0.45 s` post-throw weapon fire-lockout)*
   - `cmd.door_interact(door_id, "open" | "close" | "c2" | "silent_breach" | "wedge")` -> `(ok, reason)` *(requires `<= 260 cm` 2D & `|dZ| <= 180 cm`)*
-  - `cmd.plant_terminal("A" | "B")`
+  - `cmd.plant_terminal("A" | "B")` -> `(ok, reason)` *(returns `true, "ok"` on start, `true, "planting"` during the `1.5 s` windup, or `false, "status_..."` once already hacking/unlocked/secured)*
   - `cmd.extract()` - moves to active exit pad and holds `[E]` (`1.8 s`).
   - `cmd.choose_promotion("assault" | "sonar" | "override")` - pre-select promotion protocol BEFORE terminal hack completes (default `"assault"`; calling inside `system_promotion_triggered` is too late because the promotion is already applied).
 - Static Geometry Queries (`<= 16` calls/hook, zero hidden-entity leakage):
   - `cmd.raycast(x1, y1, z1, x2, y2, z2)` -> returns table `{ hit, dist_cm, x, y, z, surface_type, door_id }` (or `(false, "budget_exceeded")`).
   - `cmd.eval_concealment(x, y, z, yaw [, crouch])`
-  - `cmd.log(msg)`
+  - `cmd.log(msg)` - records a round diagnostic line (internal buffer holds `250` lines; REST round report returns up to `50` entries keeping head `12` + tail `38` when trimmed).
