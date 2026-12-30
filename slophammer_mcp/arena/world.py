@@ -241,6 +241,9 @@ class ActiveGrenade:
     det_pos: tuple[float, float, float]
     spawn_t: float
     det_t: float
+    gid: int = 1
+    speed: float = 0.0
+    path: tuple[tuple[float, float, float, float, float], ...] = ()
     decoy_profile: str = "footsteps"
     spotted_by_bots: set[str] = field(default_factory=set)
 
@@ -409,6 +412,7 @@ class UrbanEscapeSim:
             )
 
         self.active_grenades: list[ActiveGrenade] = []
+        self.next_grenade_id: int = 1
         self.active_smokes: list[ActiveSmoke] = []
         self.active_decoys: list[ActiveDecoy] = []
         self.def_heard_intel: list[IntelEntry] = []
@@ -800,17 +804,22 @@ class UrbanEscapeSim:
             b.grenade_cd_s = GRENADES["bot_personal_cd_s"]
             b.throw_anim_until = self.time_s + 0.45
             b.last_grenade_blocked_reason = ""
+            gid = self.next_grenade_id
+            self.next_grenade_id += 1
+            init_spd = plan.path[0][4] if plan.path else math.sqrt(plan.velocity[0]**2 + plan.velocity[1]**2 + plan.velocity[2]**2)
             self.active_grenades.append(
                 ActiveGrenade(
                     gtype=gt, by_player=False, thrower_id=b.id,
                     start=plan.start_pos, pos=plan.start_pos, det_pos=plan.detonate_pos,
                     spawn_t=self.time_s, det_t=self.time_s + plan.flight_time_s,
+                    gid=gid, speed=init_spd, path=plan.path,
                     decoy_profile=profile,
                 )
             )
             self.events_log.append({
                 "t": round(self.time_s, 2),
                 "type": "grenade_throw",
+                "gid": gid,
                 "by_player": False,
                 "thrower_id": b.id,
                 "grenade_type": gt,
@@ -1349,16 +1358,21 @@ class UrbanEscapeSim:
             self.op.grenades[gt] -= 1
             self.op.grenade_cd_s = 1.5
             self.op.refire_cd_s = max(self.op.refire_cd_s, 0.45)
+            gid = self.next_grenade_id
+            self.next_grenade_id += 1
+            init_spd = plan.path[0][4] if plan.path else math.sqrt(plan.velocity[0]**2 + plan.velocity[1]**2 + plan.velocity[2]**2)
             self.active_grenades.append(
                 ActiveGrenade(
                     gtype=gt, by_player=True, thrower_id="operative",
                     start=plan.start_pos, pos=plan.start_pos, det_pos=plan.detonate_pos,
                     spawn_t=self.time_s, det_t=self.time_s + plan.flight_time_s,
+                    gid=gid, speed=init_spd, path=plan.path,
                 )
             )
             self.events_log.append({
                 "t": round(self.time_s, 2),
                 "type": "grenade_throw",
+                "gid": gid,
                 "by_player": True,
                 "thrower_id": "operative",
                 "grenade_type": gt,
@@ -2028,13 +2042,31 @@ class UrbanEscapeSim:
 
         still_flying: list[ActiveGrenade] = []
         for g in self.active_grenades:
-            # Interpolate visual position
-            frac = clamp((self.time_s - g.spawn_t) / max(0.05, g.det_t - g.spawn_t), 0.0, 1.0)
-            g.pos = (
-                lerp(g.start[0], g.det_pos[0], frac),
-                lerp(g.start[1], g.det_pos[1], frac),
-                lerp(g.start[2], g.det_pos[2], frac) + 120.0 * 4.0 * frac * (1.0 - frac),
-            )
+            # Evaluate exact physical parabolic trajectory (with real wall/floor bounces!)
+            t_rel = max(0.0, self.time_s - g.spawn_t)
+            if len(g.path) >= 2:
+                if t_rel <= g.path[0][0]:
+                    g.pos = (g.path[0][1], g.path[0][2], g.path[0][3])
+                    g.speed = g.path[0][4]
+                elif t_rel >= g.path[-1][0]:
+                    g.pos = (g.path[-1][1], g.path[-1][2], g.path[-1][3])
+                    g.speed = g.path[-1][4]
+                else:
+                    for pi in range(1, len(g.path)):
+                        if g.path[pi][0] >= t_rel:
+                            p0, p1 = g.path[pi - 1], g.path[pi]
+                            seg_dt = max(1e-5, p1[0] - p0[0])
+                            a = clamp((t_rel - p0[0]) / seg_dt, 0.0, 1.0)
+                            g.pos = (lerp(p0[1], p1[1], a), lerp(p0[2], p1[2], a), lerp(p0[3], p1[3], a))
+                            g.speed = lerp(p0[4], p1[4], a)
+                            break
+            else:
+                frac = clamp(t_rel / max(0.05, g.det_t - g.spawn_t), 0.0, 1.0)
+                g.pos = (
+                    lerp(g.start[0], g.det_pos[0], frac),
+                    lerp(g.start[1], g.det_pos[1], frac),
+                    lerp(g.start[2], g.det_pos[2], frac) + 120.0 * 4.0 * frac * (1.0 - frac),
+                )
             # Bot flash spotting (75 deg FOV + LOS -> 0.20s reaction before look-away!)
             if g.gtype == "flash" and g.by_player:
                 for b in self.bots:
@@ -2064,6 +2096,7 @@ class UrbanEscapeSim:
             self.events_log.append({
                 "t": round(self.time_s, 2),
                 "type": "grenade_detonate",
+                "gid": g.gid,
                 "by_player": g.by_player,
                 "thrower_id": g.thrower_id,
                 "grenade_type": g.gtype,
@@ -2128,6 +2161,15 @@ class UrbanEscapeSim:
                     if bs > 0.0 or cs > 0.0:
                         self.op.blind_remaining_s = max(self.op.blind_remaining_s, bs)
                         self.op.concuss_remaining_s = max(self.op.concuss_remaining_s, cs)
+                        if bs > 0.05:
+                            self.events_log.append({
+                                "t": round(self.time_s, 2), "type": "player_flashed",
+                                "by_player": g.by_player, "thrower_id": g.thrower_id,
+                                "blind_s": round(bs, 2), "concuss_s": round(cs, 2),
+                                "x": round(dx, 1), "y": round(dy, 1), "z": round(dz, 1),
+                                "vx": round(self.op.x, 1), "vy": round(self.op.y, 1), "vz": round(self.op.z + 90.0, 1),
+                                "zone_id": self.geom.zone_at(self.op.x, self.op.y, self.op.z),
+                            })
                 for b in self.bots:
                     if not b.alive:
                         continue
@@ -2141,6 +2183,9 @@ class UrbanEscapeSim:
                         self._emit_event({
                             "type": "bot_flashed", "bot_id": b.id, "role": b.role,
                             "source": "player" if g.by_player else "ai",
+                            "by_player": g.by_player, "thrower_id": g.thrower_id,
+                            "x": round(dx, 1), "y": round(dy, 1), "z": round(dz, 1),
+                            "vx": round(b.x, 1), "vy": round(b.y, 1), "vz": round(b.z + 90.0, 1),
                             "blind_s": round(bs, 2), "concuss_s": round(cs, 2), "attenuation": round(att, 2),
                             "blinded": bs > 0.2, "concussed": cs > 0.2, "zone_id": self.geom.zone_at(b.x, b.y, b.z),
                         }, def_vm, att_vm, True, False)
@@ -2695,7 +2740,7 @@ class UrbanEscapeSim:
                                 b.bullet_dmg_dealt += hd
                                 b.hits_landed += 1
                                 self.tracers_frame.append({
-                                    "by": "bot", "hit": True, "hs": is_hs,
+                                    "by": "bot", "bot_id": b.id, "weapon": b.weapon_id, "hit": True, "hs": is_hs,
                                     "x1": round(b.x, 1), "y1": round(b.y, 1), "z1": round(b.eye_z - 12.0, 1),
                                     "x2": round(op.x, 1), "y2": round(op.y, 1), "z2": round(op.z + (152.0 if is_hs else 110.0), 1),
                                 })
@@ -2739,7 +2784,7 @@ class UrbanEscapeSim:
                     self.op_shots += 1
                     self._emit_sound(True, "shot_heard", "gunshot", op.x, op.y, op.z, 3800.0, suppressed=se["suppressed"])
                     self.tracers_frame.append({
-                        "by": "op", "hit": se["hit"], "hs": se["is_head"],
+                        "by": "op", "weapon": op.weapon_id, "hit": se["hit"], "hs": se["is_head"],
                         "x1": round(se["from"][0], 1), "y1": round(se["from"][1], 1), "z1": round(se["from"][2] - 8.0, 1),
                         "x2": round(se["to"][0], 1), "y2": round(se["to"][1], 1), "z2": round(se["to"][2], 1),
                     })
@@ -2769,7 +2814,12 @@ class UrbanEscapeSim:
             tb.defuse_progress_s = 0.0
             if self.defuser_bot_id == tb.id:
                 self.defuser_bot_id = ""
-        self._emit_event({"type": "enemy_killed", "bot_id": tb.id, "role": tb.role, "zone_id": bz, "cause": tb.death_cause}, def_vm, att_vm, True, True)
+        self._emit_event({
+            "type": "enemy_killed", "bot_id": tb.id, "role": tb.role, "zone_id": bz,
+            "cause": tb.death_cause,
+            "weapon": self.op.weapon_id if tb.death_cause == "bullet" else tb.death_cause,
+            "x": round(tb.x, 1), "y": round(tb.y, 1), "z": round(tb.z + (60.0 if tb.crouch else 90.0), 1),
+        }, def_vm, att_vm, True, True)
         alive_rem = sum(1 for b in self.bots if b.alive)
         if tb.is_king and alive_rem > 0 and not self.extraction_active:
             self._trigger_extraction(tb, def_vm, att_vm)
@@ -2977,8 +3027,12 @@ class UrbanEscapeSim:
                 for b in self.bots
             ],
             "doors": {did: d.state for did, d in self.doors.items() if d.state != "open"},
+            "all_door_ids": list(self.doors.keys()) if not self.replay_frames else None,
             "smokes": [[round(s.x, 0), round(s.y, 0), round(s.z, 0), round(s.current_radius(self.time_s), 0)] for s in self.active_smokes],
-            "grens": [[g.gtype, round(g.pos[0], 0), round(g.pos[1], 0), round(g.pos[2], 0)] for g in self.active_grenades],
+            "grens": [
+                [g.gtype, round(g.pos[0], 1), round(g.pos[1], 1), round(g.pos[2], 1), g.gid, ("operative" if g.by_player else g.thrower_id), round(g.speed, 1)]
+                for g in self.active_grenades
+            ],
             "terms": {tid: [t.status, round(t.hack_remaining_s, 1)] for tid, t in self.terminals.items()},
             "tracers": list(self.tracers_frame),
         })

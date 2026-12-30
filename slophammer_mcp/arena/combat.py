@@ -229,6 +229,7 @@ class GrenadePlan:
     first_hit_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
     detonate_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
     flight_time_s: float = 0.0
+    path: tuple[tuple[float, float, float, float, float], ...] = ()
 
 
 def _solve_ballistic_vel(
@@ -259,10 +260,10 @@ def simulate_grenade_arc(
     vel: tuple[float, float, float],
     gtype: str,
     closed_doors: set[str] | None,
-) -> tuple[tuple[float, float, float], tuple[float, float, float], float, bool]:
+) -> tuple[tuple[float, float, float], tuple[float, float, float], float, bool, tuple[tuple[float, float, float, float, float], ...]]:
     """Simulate 3D parabolic flight with 8 cm sphere pad & bounces.
 
-    Returns (first_hit_pos, detonate_pos, detonate_time_s, blocked_near_hand).
+    Returns (first_hit_pos, detonate_pos, detonate_time_s, blocked_near_hand, path_samples).
     """
     g = GRENADES["gravity_cms2"] * (GRENADES["smoke_gravity_scale"] if gtype == "smoke" else 1.0)
     if gtype == "frag":
@@ -282,6 +283,9 @@ def simulate_grenade_arc(
     first_hit: tuple[float, float, float] | None = None
     blocked_near_hand = False
     dist_traveled = 0.0
+    samples: list[tuple[float, float, float, float, float]] = [
+        (0.0, x, y, z, math.sqrt(vx * vx + vy * vy + vz * vz))
+    ]
 
     while t < fuse:
         step = min(dt, fuse - t)
@@ -316,19 +320,23 @@ def simulate_grenade_arc(
                 # Floor bounce deploys smoke quickly
                 fuse = min(fuse, t + 0.20)
             stop_spd = 140.0 if gtype == "smoke" else 40.0
-            if math.sqrt(vx * vx + vy * vy + vz * vz) < stop_spd and hit.nz > 0.6:
+            cur_spd = math.sqrt(vx * vx + vy * vy + vz * vz)
+            samples.append((t + step, x, y, z, cur_spd))
+            if cur_spd < stop_spd and hit.nz > 0.6:
                 vx = vy = vz = 0.0
                 t = fuse
+                samples.append((fuse, x, y, z, 0.0))
                 break
         else:
             dist_traveled += math.sqrt((nx - x) ** 2 + (ny - y) ** 2 + (nz - z) ** 2)
             x, y, z = nx, ny, nz
             vz += g * step
+            samples.append((t + step, x, y, z, math.sqrt(vx * vx + vy * vy + vz * vz)))
         t += step
 
     if first_hit is None:
         first_hit = (x, y, z)
-    return first_hit, (x, y, z), fuse, blocked_near_hand
+    return first_hit, (x, y, z), fuse, blocked_near_hand, tuple(samples)
 
 
 def plan_grenade_throw(
@@ -370,7 +378,7 @@ def plan_grenade_throw(
             vel = _solve_ballistic_vel(orig[0], orig[1], orig[2], tx, ty, tz + 30.0, spd, g_abs, high_arc=high)
             if vel is None:
                 continue
-            fh, det, ftime, near_blocked = simulate_grenade_arc(geom, orig, vel, gtype, closed_doors)
+            fh, det, ftime, near_blocked, path_pts = simulate_grenade_arc(geom, orig, vel, gtype, closed_doors)
             if near_blocked:
                 best_blocked = "trajectory_blocked"
                 continue
@@ -397,7 +405,7 @@ def plan_grenade_throw(
             err = math.sqrt((det[0] - tx) ** 2 + (det[1] - ty) ** 2 + (det[2] - tz) ** 2)
             tol = 580.0 if gtype in ("flash", "smoke") else 480.0
             if err <= tol:
-                return GrenadePlan(True, "ok", orig, vel, fh, det, ftime)
+                return GrenadePlan(True, "ok", orig, vel, fh, det, ftime, path_pts)
 
     return GrenadePlan(False, best_blocked)
 

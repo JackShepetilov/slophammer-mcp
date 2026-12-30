@@ -262,16 +262,21 @@ def build_slopreplay_bytes(
         for fr in padded_frames:
             t = float(fr["t"])
             # Slot 0: Operative (UE5 capsule center Z: floor + 60 cm crouched vs floor + 90 cm standing)
+            # Compute vz strictly from floor_z (NEVER capsule half-height delta!) and clamp ground ramp vz
+            # below UE5's 95 cm/s MOVE_Falling threshold so crouch/ramps never trigger fake jump animations!
             op = fr["op"]
             op_alive = bool(op.get("alive", True)) and float(op.get("hp", 0)) > 0.0
             op_crouch = op_alive and bool(op.get("crouch"))
-            ox, oy, oz = float(op["x"]), float(op["y"]), float(op["z"]) + (60.0 if op_crouch else 90.0)
+            op_fz = float(op["z"])
+            ox, oy, oz = float(op["x"]), float(op["y"]), op_fz + (60.0 if op_crouch else 90.0)
             vx = vy = vz = 0.0
             if 0 in prev_pos:
-                pt, px, py, pz = prev_pos[0]
+                pt, px, py, pfz = prev_pos[0]
                 dt = max(0.01, t - pt)
-                vx, vy, vz = (ox - px) / dt, (oy - py) / dt, (oz - pz) / dt
-            prev_pos[0] = (t, ox, oy, oz)
+                vx, vy = (ox - px) / dt, (oy - py) / dt
+                raw_vz = (op_fz - pfz) / dt
+                vz = max(-55.0, min(55.0, raw_vz))
+            prev_pos[0] = (t, ox, oy, op_fz)
             fl = FLAG_IS_PLAYER | (FLAG_ALIVE if op_alive else FLAG_DEAD)
             if op_crouch:
                 fl |= FLAG_CROUCHED
@@ -296,13 +301,16 @@ def build_slopreplay_bytes(
                 sl = bi + 1
                 b_alive = bool(b.get("alive", True)) and float(b.get("hp", 0)) > 0.0
                 b_crouch = b_alive and bool(b.get("crouch"))
-                bx, by, bz = float(b["x"]), float(b["y"]), float(b["z"]) + (60.0 if b_crouch else 90.0)
+                b_fz = float(b["z"])
+                bx, by, bz = float(b["x"]), float(b["y"]), b_fz + (60.0 if b_crouch else 90.0)
                 bvx = bvy = bvz = 0.0
                 if sl in prev_pos:
-                    pt, px, py, pz = prev_pos[sl]
+                    pt, px, py, pfz = prev_pos[sl]
                     dt = max(0.01, t - pt)
-                    bvx, bvy, bvz = (bx - px) / dt, (by - py) / dt, (bz - pz) / dt
-                prev_pos[sl] = (t, bx, by, bz)
+                    bvx, bvy = (bx - px) / dt, (by - py) / dt
+                    raw_bvz = (b_fz - pfz) / dt
+                    bvz = max(-55.0, min(55.0, raw_bvz))
+                prev_pos[sl] = (t, bx, by, b_fz)
                 bfl = FLAG_ALIVE if b_alive else FLAG_DEAD
                 if b.get("king"):
                     bfl |= FLAG_IS_KING
@@ -322,10 +330,19 @@ def build_slopreplay_bytes(
                 )
                 num_actor_frames += 1
 
-            # Flying grenades
+            # Flying grenades (persistent monotonic gid, real thrower_slot, real speed!)
             for gi, g in enumerate(fr.get("grens", [])):
                 gk = GRENADE_KIND_ID.get(str(g[0]).lower(), 4)
-                proj_frames_bytes += _pack_proj_frame(t, gi + 1, 255, gk, float(g[1]), float(g[2]), float(g[3]), 0.0)
+                gid = int(g[4]) if len(g) >= 5 else (gi + 1)
+                t_raw = str(g[5]) if len(g) >= 6 else ""
+                if t_raw == "operative":
+                    t_slot = 0
+                elif t_raw:
+                    t_slot = bot_id_to_slot.get(t_raw, 255)
+                else:
+                    t_slot = 255
+                g_spd = float(g[6]) if len(g) >= 7 else 0.0
+                proj_frames_bytes += _pack_proj_frame(t, gid, t_slot, gk, float(g[1]), float(g[2]), float(g[3]), g_spd)
                 num_proj_frames += 1
 
         buf += struct.pack("<i", num_actor_frames)
@@ -333,10 +350,18 @@ def build_slopreplay_bytes(
         buf += struct.pack("<i", num_proj_frames)
         buf += proj_frames_bytes
 
-        # Discrete Events (Doors + Shots from tracers + Kills + Grenades + Smokes + Commander logs)
+        # Discrete Events (Doors + Shots from tracers + Kills + Grenades + Smokes + Flash + Commander)
         evs: list[tuple[float, int, int, int, tuple[float, float, float], tuple[float, float, float], float, int, int, str, str]] = []
-        # Emit EV_DOOR_STATE transitions so UE5 renders closed, locked (red), wedged, and breached doors accurately!
+        # Emit t=0 initial snapshot of all tactical doors + all state transitions!
         prev_doors: dict[str, str] = {}
+        init_door_ids = (frames[0].get("all_door_ids") or []) if frames else []
+        if frames and init_door_ids:
+            d0 = frames[0].get("doors") or {}
+            for did in sorted(init_door_ids):
+                st0 = d0.get(did, "open")
+                ue_st0 = "closed" if st0 == "breach_armed" else st0
+                evs.append((0.0, EV_DOOR_STATE, 255, 255, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0, 0, 0, str(did), str(ue_st0)))
+                prev_doors[did] = st0
         for fr in frames:
             t = float(fr["t"])
             cur_doors: dict[str, str] = fr.get("doors") or {}
@@ -347,45 +372,71 @@ def build_slopreplay_bytes(
                 if new_st != old_st:
                     ue_st = "closed" if new_st == "breach_armed" else new_st
                     evs.append((t, EV_DOOR_STATE, 255, 255, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0, 0, 0, str(did), str(ue_st)))
-            prev_doors = dict(cur_doors)
+            prev_doors = {did: cur_doors.get(did, "open") for did in all_dids}
             for tr in fr.get("tracers", []):
                 by_op = tr.get("by") == "op"
-                sub = 0 if by_op else 1
+                if by_op:
+                    sub = 0
+                else:
+                    sub = bot_id_to_slot.get(str(tr.get("bot_id", "")), 1)
                 fl = (1 if tr.get("hs") else 0) | (4 if by_op else 0)
+                wlbl = str(tr.get("weapon") or "shot")
                 evs.append((
                     t, EV_SHOT, sub, 255,
                     (float(tr.get("x1", 0)), float(tr.get("y1", 0)), float(tr.get("z1", 500))),
                     (float(tr.get("x2", 0)), float(tr.get("y2", 0)), float(tr.get("z2", 500))),
-                    0.0, fl, 0, "shot", "",
+                    0.0, fl, 0, wlbl, "",
                 ))
         for ev in rp.get("events", []):
             et = float(ev.get("t", 0.0))
             kind = str(ev.get("type", ""))
             if kind == "enemy_killed":
                 tslot = bot_id_to_slot.get(str(ev.get("bot_id", "")), 255)
-                evs.append((et, EV_KILL, 0, tslot, (0, 0, 0), (0, 0, 0), 0.0, 6, 0, str(ev.get("role", "")), str(ev.get("zone_id", ""))))
+                cause_lbl = str(ev.get("weapon") or ev.get("cause") or ev.get("role") or "")
+                vx_k = float(ev.get("x", 0.0))
+                vy_k = float(ev.get("y", 0.0))
+                vz_k = float(ev.get("z", 0.0))
+                evs.append((et, EV_KILL, 0, tslot, (0.0, 0.0, 0.0), (vx_k, vy_k, vz_k), 0.0, 6, 0, cause_lbl, str(ev.get("zone_id", ""))))
             elif kind == "grenade_throw":
                 by_pl = bool(ev.get("by_player", False))
                 sub = 0 if by_pl else bot_id_to_slot.get(str(ev.get("thrower_id", "")), 255)
                 glabel = str(ev.get("grenade_type", "frag")).lower()
+                gid_ev = int(ev.get("gid", 0)) or GRENADE_KIND_ID.get(glabel, 0)
                 evs.append((
                     et, EV_GRENADE_THROW, sub, 255,
                     (float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("z", 0))),
                     (float(ev.get("tx", 0)), float(ev.get("ty", 0)), float(ev.get("tz", 0))),
-                    0.0, 4 if by_pl else 0, GRENADE_KIND_ID.get(glabel, 0), glabel, "",
+                    0.0, 4 if by_pl else 0, gid_ev, glabel, "",
                 ))
             elif kind == "grenade_detonate":
                 by_pl = bool(ev.get("by_player", False))
                 sub = 0 if by_pl else bot_id_to_slot.get(str(ev.get("thrower_id", "")), 255)
                 glabel = str(ev.get("grenade_type", "frag")).lower()
+                gid_ev = int(ev.get("gid", 0)) or GRENADE_KIND_ID.get(glabel, 0)
                 evs.append((
                     et, EV_GRENADE_DETONATE, sub, 255,
                     (float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("z", 0))),
-                    (0, 0, 0), 0.0, 4 if by_pl else 0, GRENADE_KIND_ID.get(glabel, 0), glabel, str(ev.get("zone_id", "")),
+                    (0, 0, 0), 0.0, 4 if by_pl else 0, gid_ev, glabel, str(ev.get("zone_id", "")),
                 ))
             elif kind == "bot_flashed":
                 tslot = bot_id_to_slot.get(str(ev.get("bot_id", "")), 255)
-                evs.append((et, EV_FLASH_BLIND, 0, tslot, (0, 0, 0), (0, 0, 0), float(ev.get("blind_s", 0.0)), 0, 0, "flash", str(ev.get("zone_id", ""))))
+                by_pl = bool(ev.get("by_player", ev.get("source") == "player"))
+                sub = 0 if by_pl else bot_id_to_slot.get(str(ev.get("thrower_id", "")), 255)
+                evs.append((
+                    et, EV_FLASH_BLIND, sub, tslot,
+                    (float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("z", 0))),
+                    (float(ev.get("vx", 0)), float(ev.get("vy", 0)), float(ev.get("vz", 0))),
+                    float(ev.get("blind_s", 0.0)), 4 if by_pl else 0, 0, "flash", str(ev.get("zone_id", "")),
+                ))
+            elif kind == "player_flashed":
+                by_pl = bool(ev.get("by_player", False))
+                sub = 0 if by_pl else bot_id_to_slot.get(str(ev.get("thrower_id", "")), 255)
+                evs.append((
+                    et, EV_FLASH_BLIND, sub, 0,
+                    (float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("z", 0))),
+                    (float(ev.get("vx", 0)), float(ev.get("vy", 0)), float(ev.get("vz", 0))),
+                    float(ev.get("blind_s", 0.0)), 4 if by_pl else 0, 0, "flash", str(ev.get("zone_id", "")),
+                ))
             elif kind == "smoke_deployed":
                 evs.append((et, EV_SMOKE_DEPLOY, 0 if ev.get("by_player") else 1, 255, (float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("z", 0))), (0, 0, 0), 460.0, 0, 0, "smoke", str(ev.get("zone_id", ""))))
             elif kind == "commander_down":
